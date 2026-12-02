@@ -25,7 +25,11 @@
     "test:speech": "node scripts/verify-speech.js",
     "test:voxcpm": ".voxcpm-venv/bin/python scripts/verify-voxcpm.py",
     "test:ffmpeg": "node scripts/verify-ffmpeg.js",
-    "test:ai-local": "npm run test:ollama && npm run test:demucs && npm run test:speech && npm run test:ffmpeg"
+    "test:ai-local": "npm run test:ollama && npm run test:demucs && npm run test:speech && npm run test:ffmpeg",
+    "dub:diagnose": "python3 scripts/dubbing_lab.py diagnose",
+    "dub:speaker-first": ".venv/bin/python scripts/dubbing_lab.py speaker-first",
+    "dub:benchmark": ".voxcpm-venv/bin/python scripts/benchmark_clone.py",
+    "dub:score": "python3 scripts/score_clone_benchmark.py"
   },
   "dependencies": {
     "playwright": "^1.56.1"

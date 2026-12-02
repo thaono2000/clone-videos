@@ -20,6 +20,23 @@ Measured 2026-12-01 on a MacBook Pro with Apple M3 Pro, 14 CPU cores and 18 GB u
 | Adaptive `SPEAKER_00` candidate batch | VoxCPM2 MLX 4-bit, then ECAPA CPU and MLX Whisper sequentially | 26.191 s initial VoxCPM2 worker; latest cached API call 9.76 s | 7.326 s initial Vox worker CPU | 662,519,808 bytes Vox worker RSS; 4,621,221,676 bytes Metal peak | Metal memory measured; GPU utilization not measured | Initial run generated 3 candidates in one model load; all reference audio/transcript audits passed. Cached repeats recorded 3 hits and 0 generations. Whisper transcript match was 69%, 94%, 91%; ECAPA cosine was 0.268, 0.053, 0.268 for c03, c04, c01. c01 ranked first at 83/100 diagnostic score. No naturalness score; listen before approval. |
 | Full `episode-01.mp4` clone/export | All local engines | Not completed | Not measured | Not measured | MPS/Metal paths used; utilization not measured | 61 suggested mappings and 27 low-confidence cues still require review; no full-episode dub is claimed. |
 
+## Reference-conditioned VoxCPM2 4-bit vs 8-bit
+
+Measured 2026-12-02 on the same M3 Pro after both model weights were cached. Both runs used the same authorized 13.44-second `SPEAKER_00` reference, its verified transcript, the same short Vietnamese target, and three generations per model in separate workers. This isolates the quantization comparison but is too small to establish voice quality.
+
+| Model | Warm model load | Mean generation (3 runs) | Process peak RSS | MLX Metal peak | ECAPA mean cosine | Whisper target wording |
+|---|---:|---:|---:|---:|---:|---|
+| VoxCPM2 4-bit | 2.834 s | 3.501 s | 830 MiB | 4.17 GiB | 0.303 | 1/3 aligned with intended wording |
+| VoxCPM2 8-bit | 2.009 s | 3.806 s | 3.26 GiB | 5.39 GiB | 0.335 | 3/3 aligned with intended wording |
+
+All six results were generated with `ref_audio` and `ref_text`; the benchmark records matching reference/transcript/target hashes for both workers. The first 8-bit model download happened before this warm comparison and is not included in its load time. ECAPA cosine is an uncalibrated cross-lingual diagnostic; Whisper is an automatic intelligibility check. Neither measures naturalness or proves that the clone sounds like the source. No human listening score was recorded, and GPU utilization was not measured. The sample suggests 8-bit used substantially more memory and was slightly slower in this run; three short generations are insufficient grounds to change the production default from 4-bit.
+
+## Dubbing lab experiment
+
+On 2026-12-02, the read-only diagnostic for job `bddd3b11-20e4-49b2-8360-545f118d4766` reported 137 cues: 49 HIGH, 61 MEDIUM and 27 LOW. Of the MEDIUM cues, 49 requested confirmation of a proposed speaker, 6 used a nearest-turn suggestion, 5 were bracketed by the same speaker, and 1 had temporal-plus-embedding support. Of the LOW cues, 16 had no diarized speech, 9 had low temporal coverage, 1 had possible speaker-change ambiguity, and 1 conflicted with word-aligned evidence. These are engine reasons, not accuracy measurements.
+
+The separate speaker-first experiment took 43.2 seconds and produced 116 windows, 114 ASR segments, and 26 windows without recognized words. It found 55 of the 137 existing cues with less than 50% temporal overlap against experimental segments. These outputs remain unconfirmed, were not integrated with translation/export, and do not establish that dialogue was complete or mapped correctly. The original checkpoint and subtitles were left unchanged.
+
 ## Current consented episode clone checks
 
 `episode-01.mp4` is 435.33 seconds. A fresh automatic-dub analysis job completed on 2026-12-02 in 150.32 seconds, from job creation through `needs_review`. The original SRT, translated SRT and source video were unchanged; the new aligned subtitle was stored in the job work directory. The translated SRT has 137 chronological cues. Pyannote Community-1 exclusive diarization was verified on the full audio and returned 3 speakers and 138 turns. MLX Whisper returned 548 word timestamps: 78 cues were aligned directly to words, 15 received neighboring-anchor timing refinement, and 44 retain their prior timing because no safe word match was available. Alignment marks 49 cues HIGH_CONFIDENCE, 61 MEDIUM_CONFIDENCE and 27 LOW_CONFIDENCE. These are engine confidence categories, not measured accuracy against human-labelled ground truth. The 27 LOW cues break down into 16 with no diarized speech, 9 with low temporal coverage, 1 possible speaker change/ambiguity, and 1 conflict between the original and word-aligned speaker evidence; the 61 MEDIUM cues include 49 proposed-speaker confirmations, 6 nearest-turn suggestions, 5 same-speaker bracket matches, and 1 temporal-plus-embedding agreement. They remain review work. The checkpoint exposes five reference candidates per speaker (15 total), with audio/VAD, transcript, overlap, clipping, noise and speech-rate checks. Best sample scores were 86/100 for `SPEAKER_00`, 88/100 for `SPEAKER_01` and 96/100 for `SPEAKER_02`. The fresh run produced the same 49/61/27 HIGH/MEDIUM/LOW distribution as the prior checkpoint (zero change in each category); a new job did not improve the confidence totals. The run stopped at speaker review: no clone preview or full episode export was generated, and the quality of the newly selected voice samples still needs human listening.
@@ -48,9 +65,12 @@ The six-cue Qwen CPU/RSS sample used `ps` polling while the application queue ra
 
 ## Verification performed
 
-- `npm test`: 64 tests; 57 passed, 7 Chromium tests skipped by default, no failures.
-- `npm run test:python`: 12 tests passed, including repeated `c00` candidate identity coverage.
+- `npm test` after the dubbing lab changes: 66 tests; 59 passed, 7 Chromium tests skipped by default, no failures.
+- `npm run test:python`: 19 tests passed.
 - `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 7 Chromium tests passed.
+- Python compilation and `node --check src/profile-matching.js` passed; `git diff --check` reported no whitespace errors.
+- `npm run check:ai`: MLX Whisper, Ollama/Qwen3, Demucs, Pyannote, SpeechBrain/ECAPA, VoxCPM2 and FFmpeg report installed/runtime-ready/inference-verified on this Mac.
+- The new read-only diagnostic and speaker-first tools ran on the current episode checkpoint; a real 4-bit/8-bit reference-conditioned VoxCPM2 comparison ran with three generations per model. See the dated sections above for measured results and limits.
 - `npm run test:ai-local`: real Qwen3 8B translation through the application queue, Demucs MPS separation, MLX Whisper ASR through the application queue, SpeechBrain ECAPA embedding, and Studio soft-subtitle MP4 export all passed with locally generated fixtures.
 - Real `VoxCPM2.generate()` inference ran on three approved references. Runtime sidecars confirmed `ref_audio` and `ref_text` were passed for each; SpeechBrain ECAPA diagnostics were calculated from generated previews.
 - JavaScript syntax checks and Python `compileall` passed.

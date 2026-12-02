@@ -64,6 +64,9 @@ test('SQLite migration adds dubbing checkpoints, speaker profiles and engine ver
 test('automatic multi-speaker review, preview, generation, single-cue regeneration and consent revocation', { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'studio-auto-dub-'));
   const input = video(root), originalBytes = readFileSync(input);
+  const translatedSrt = input + '.translated.srt';
+  const translatedBefore = '1\n00:00:00,000 --> 00:00:01,800\nBản dịch đã lưu trước đó\n';
+  writeFileSync(translatedSrt, translatedBefore);
   let generated = 0;
   let batchPreviewCalls = 0;
   let activeBatchPreviews = 0, peakBatchPreviews = 0;
@@ -131,6 +134,19 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     assert.equal(peakBatchPreviews, 1);
     const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues });
     assert.match(savedTimeline.job.detail, /Đã xác nhận speaker cho 1 câu/);
+    assert.equal(readFileSync(translatedSrt, 'utf8'), translatedBefore);
+    const alignedSrt = join(root, '.download-state', 'dubbing', 'jobs', id, 'aligned-translated.srt');
+    assert.match(readFileSync(alignedSrt, 'utf8'), /Xin chào/);
+    const checkpointDb = new DatabaseSync(join(root, '.download-state/studio.sqlite'));
+    const checkpoint = JSON.parse(checkpointDb.prepare('SELECT checkpoint FROM studio_jobs WHERE id=?').get(id).checkpoint);
+    const validWorkDir = checkpoint.workDir;
+    checkpoint.workDir = join(root, 'outside');
+    checkpointDb.prepare('UPDATE studio_jobs SET checkpoint=? WHERE id=?').run(JSON.stringify(checkpoint), id);
+    await assert.rejects(() => studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues }), /Checkpoint work directory is invalid/);
+    assert.equal(existsSync(join(root, 'outside', 'aligned-translated.srt')), false);
+    checkpoint.workDir = validWorkDir;
+    checkpointDb.prepare('UPDATE studio_jobs SET checkpoint=? WHERE id=?').run(JSON.stringify(checkpoint), id);
+    checkpointDb.close();
     await assert.rejects(() => studio.reviewSpeaker({ authorized: true, jobId: id, speakerId: 'SPEAKER_00', action: 'approve' }), /sự đồng ý/);
     assert.throws(() => studio.continueDub({ authorized: true, jobId: id }), /nhân bản/);
     await assert.rejects(() => studio.reviewSpeakersBulk({ authorized: true, jobId: id, items: [{ speakerId: 'SPEAKER_00', candidateId: 'c01' }] }), /sự đồng ý/);
