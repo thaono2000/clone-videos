@@ -3,6 +3,30 @@ import { createHash } from 'node:crypto';
 const overlapSeconds = (a, b) => Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
 const speakerOf = turn => String(turn.speakerId ?? turn.speaker_id ?? turn.speaker ?? '').trim();
 
+// Measure the union of clipped turns, not the sum: duplicated/overlapping
+// turns from a single speaker must not inflate temporal confidence.
+function coverageBySpeaker(cue, turns) {
+  const intervals = new Map();
+  for (const turn of turns) {
+    const start = Math.max(cue.start, turn.start), end = Math.min(cue.end, turn.end);
+    if (end - start <= 0.05) continue;
+    const id = speakerOf(turn);
+    if (!intervals.has(id)) intervals.set(id, []);
+    intervals.get(id).push([start, end]);
+  }
+  const amounts = new Map();
+  for (const [id, spans] of intervals) {
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let total = 0, [start, end] = spans[0];
+    for (const [nextStart, nextEnd] of spans.slice(1)) {
+      if (nextStart <= end) end = Math.max(end, nextEnd);
+      else { total += end - start; start = nextStart; end = nextEnd; }
+    }
+    amounts.set(id, total + end - start);
+  }
+  return amounts;
+}
+
 function normalizedSpeechText(text) {
   return [...String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')];
 }
@@ -57,11 +81,12 @@ export function alignCuesToSpeech(cues, segments, { maxOffset = 12, minimumSimil
 }
 
 export function alignCuesToWords(cues, segments, { maxOffset = 12, minimumSimilarity = 0.76, ambiguityMargin = 0.035 } = {}) {
+  const segmentList = Array.isArray(segments) ? segments : Array.isArray(segments?.segments) ? segments.segments : [];
   const flattened = Array.isArray(segments?.words) && segments.words.length
     ? segments.words
-    : (segments || []).flatMap(segment => segment.words || []);
+    : segmentList.flatMap(segment => segment.words || []);
   const words = flattened.filter(word => Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > word.start && String(word.word || '').trim()).sort((a, b) => a.start - b.start || a.end - b.end);
-  if (!words.length) return alignCuesToSpeech(cues, segments);
+  if (!words.length) return alignCuesToSpeech(cues, segmentList);
   let previousAlignedEnd = -Infinity, previousOriginalEnd = -Infinity;
   const aligned = cues.map(cue => {
     const sourceText = cue.sourceText ?? cue.text;
@@ -117,7 +142,9 @@ export function alignCuesToWords(cues, segments, { maxOffset = 12, minimumSimila
 
 export function speakerConfidenceThresholds(environment = process.env) {
   const read = (name, fallback) => {
-    const value = Number(environment[name]);
+    const raw = environment[name];
+    if (raw == null || String(raw).trim() === '') return fallback;
+    const value = Number(raw);
     return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
   };
   const high = read('STUDIO_SPEAKER_HIGH_THRESHOLD', 0.82);
@@ -238,23 +265,11 @@ export function mapCuesToSpeakers(cues, turns, { exclusiveTurns = [], thresholds
   const validExclusive = exclusiveTurns.filter(t => speakerOf(t) && Number.isFinite(t.start) && Number.isFinite(t.end) && t.end > t.start);
   return cues.map(cue => {
     const duration = cue.end - cue.start;
-    const amounts = new Map(), exclusiveAmounts = new Map();
-    const active = [];
-    for (const turn of validTurns) {
-      const seconds = overlapSeconds(cue, turn);
-      if (seconds <= 0.05) continue;
-      const speakerId = speakerOf(turn);
-      amounts.set(speakerId, (amounts.get(speakerId) || 0) + seconds);
-      active.push({ turn, speakerId });
-    }
+    const amounts = coverageBySpeaker(cue, validTurns);
+    const exclusiveAmounts = coverageBySpeaker(cue, validExclusive.length ? validExclusive : validTurns);
+    const active = validTurns.filter(turn => overlapSeconds(cue, turn) > 0.05)
+      .map(turn => ({ turn: { start: Math.max(cue.start, turn.start), end: Math.min(cue.end, turn.end) }, speakerId: speakerOf(turn) }));
     const speakerIds = [...amounts].sort((a, b) => b[1] - a[1]).map(([speakerId]) => speakerId);
-    for (const turn of (validExclusive.length ? validExclusive : validTurns)) {
-      const seconds = overlapSeconds(cue, turn);
-      if (seconds > 0.05) {
-        const speakerId = speakerOf(turn);
-        exclusiveAmounts.set(speakerId, (exclusiveAmounts.get(speakerId) || 0) + seconds);
-      }
-    }
     let overlap = false;
     for (let i = 0; i < active.length && !overlap; i++) {
       for (let j = i + 1; j < active.length; j++) {
@@ -269,9 +284,9 @@ export function mapCuesToSpeakers(cues, turns, { exclusiveTurns = [], thresholds
     const covered = Math.min(duration, exclusiveAmounts.get(primaryId) || amounts.get(primaryId) || 0);
     let confidence = duration > 0 ? covered / duration : 0;
     const totalVoice = [...amounts.values()].reduce((sum, value) => sum + value, 0);
-    const runnerUp = ranked[1]?.[1] || amounts.get(speakerIds[1]) || 0;
+    const runnerUp = Math.max(0, ...[...amounts, ...exclusiveAmounts].filter(([id]) => id !== primaryId).map(([, seconds]) => seconds));
     const primaryTotal = ranked[0]?.[1] || covered;
-    const dominant = !primaryId || ranked.length <= 1 || (primaryTotal / Math.max(primaryTotal + runnerUp, 0.001) >= 0.68 && primaryTotal / Math.max(runnerUp, 0.001) >= 1.8);
+    const dominant = !primaryId || runnerUp === 0 || (primaryTotal / Math.max(primaryTotal + runnerUp, 0.001) >= 0.68 && primaryTotal / Math.max(runnerUp, 0.001) >= 1.8);
     // Short timing drift can make one caption overlap two adjacent turns.
     // Keep it only when one non-overlapping diarized voice clearly dominates.
     let suggestedSpeakerId = !overlap && dominant && confidence >= thresholds.medium ? primaryId : null;
@@ -324,6 +339,28 @@ export function mapCuesToSpeakers(cues, turns, { exclusiveTurns = [], thresholds
       speakerEvidence: assignmentEvidence,
     };
   });
+}
+
+// Never attach word-alignment metadata to the original timestamps. Conflicting
+// high-confidence assignments are evidence for review, not a reason to guess.
+export function chooseAlignedSpeakerCue(original, aligned) {
+  if (!aligned.alignment) return original;
+  if (original.speakerConfidenceStatus !== 'HIGH_CONFIDENCE') return aligned;
+  if (aligned.alignment.level === 'neighbor-offset') return original;
+  if (aligned.speakerId && original.speakerId && aligned.speakerId !== original.speakerId) {
+    return {
+      ...aligned,
+      speakerId: null,
+      suggestedSpeakerId: null,
+      speakerIds: [...new Set([...(original.speakerIds || []), ...(aligned.speakerIds || []), original.speakerId, aligned.speakerId])],
+      speakerConfirmed: false,
+      speakerConfidenceStatus: 'LOW_CONFIDENCE',
+      speakerConfidenceReason: 'original_aligned_speaker_conflict',
+      originalSpeakerId: original.speakerId,
+      alignedSpeakerId: aligned.speakerId,
+    };
+  }
+  return aligned;
 }
 
 export function cosineSimilarity(left, right) {

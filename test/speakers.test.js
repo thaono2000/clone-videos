@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, confidentProfileMatch, cosineSimilarity, mapCuesToSpeakers, rankProfileMatches, referenceQuality, referenceTranscriptIssues, segmentCacheKey, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from '../src/speakers.js';
+import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, chooseAlignedSpeakerCue, confidentProfileMatch, cosineSimilarity, mapCuesToSpeakers, rankProfileMatches, referenceQuality, referenceTranscriptIssues, segmentCacheKey, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from '../src/speakers.js';
 
 test('assigns only a single dominant speaker and marks overlapping speech for review', () => {
   const cues = [{ start: 0, end: 2, text: 'A' }, { start: 2, end: 4, text: 'B' }, { start: 4, end: 6, text: 'C' }];
@@ -180,4 +180,47 @@ test('short ASR references are surfaced for manual review before profile approva
   assert.deepEqual(referenceTranscriptIssues('这是一个足够长的中文参考语音'), []);
   assert.deepEqual(referenceTranscriptIssues('A short sample sentence with enough words.'), []);
   assert.deepEqual(referenceTranscriptIssues(''), ['transcript_too_short']);
+});
+
+
+test('duplicate same-speaker turns cannot inflate temporal coverage', () => {
+  const [cue] = mapCuesToSpeakers([{ start: 0, end: 2 }], [
+    { start: 0, end: 1, speaker: 'A' }, { start: 0, end: 1, speaker: 'A' },
+    { start: 0.5, end: 1, speaker: 'A' },
+  ]);
+  assert.equal(cue.confidence, 0.5);
+  assert.equal(cue.speakerConfidenceStatus, 'MEDIUM_CONFIDENCE');
+});
+
+test('exclusive diarization does not erase a competing regular speaker', () => {
+  const turns = [{ start: 0, end: 1, speaker: 'A' }, { start: 1, end: 2, speaker: 'B' }];
+  const [cue] = mapCuesToSpeakers([{ start: 0, end: 2 }], turns, { exclusiveTurns: [turns[0]] });
+  assert.equal(cue.speakerId, null);
+  assert.equal(cue.speakerConfidenceStatus, 'LOW_CONFIDENCE');
+});
+
+test('word alignment accepts structured ASR data with missing word timestamps', () => {
+  const [cue] = alignCuesToWords([{ start: 4, end: 5, text: '你好朋友' }], {
+    segments: [{ start: 3, end: 4, text: '你好朋友' }], words: [],
+  });
+  assert.equal(cue.start, 3);
+  assert.equal(cue.alignment.method, 'mlx-whisper');
+});
+
+test('same speaker alignment retains corrected timestamps and conflicting evidence requires review', () => {
+  const original = { start: 4, end: 6, speakerId: 'A', speakerIds: ['A'], speakerConfidenceStatus: 'HIGH_CONFIDENCE' };
+  const aligned = { start: 3, end: 5, speakerId: 'A', speakerIds: ['A'], speakerConfidenceStatus: 'HIGH_CONFIDENCE', alignment: { level: 'word' } };
+  assert.equal(chooseAlignedSpeakerCue(original, aligned).start, 3);
+  const conflict = chooseAlignedSpeakerCue(original, { ...aligned, speakerId: 'B', speakerIds: ['B'] });
+  assert.equal(conflict.speakerId, null);
+  assert.equal(conflict.speakerConfidenceStatus, 'LOW_CONFIDENCE');
+  assert.deepEqual(conflict.speakerIds, ['A', 'B']);
+  const neighbor = { ...aligned, alignment: { level: 'neighbor-offset' } };
+  assert.equal(chooseAlignedSpeakerCue(original, neighbor), original);
+  const overlap = { ...aligned, speakerId: null, overlap: true, speakerConfidenceStatus: 'LOW_CONFIDENCE' };
+  assert.equal(chooseAlignedSpeakerCue(original, overlap).speakerConfidenceStatus, 'LOW_CONFIDENCE');
+});
+
+test('empty confidence environment variables retain safe defaults', () => {
+  assert.deepEqual(speakerConfidenceThresholds({ STUDIO_SPEAKER_HIGH_THRESHOLD: '', STUDIO_SPEAKER_MEDIUM_THRESHOLD: ' ' }), speakerConfidenceThresholds({}));
 });

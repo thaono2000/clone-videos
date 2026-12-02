@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseSrt, toSrt, translateCues, ollamaRequest, unloadOllama } from './subtitles.js';
-import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, mapCuesToSpeakers, rankProfileMatches, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from './speakers.js';
+import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from './speakers.js';
 import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -173,14 +173,9 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     if (!verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
   }
   const originalMapping = mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns });
-  const alignedSourceCues = speechWords.length ? alignCuesToWords(sourceCues, { ...speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
+  const alignedSourceCues = speechWords.length ? alignCuesToWords(sourceCues, { segments: speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
   const alignedMapping = mapCuesToSpeakers(alignedSourceCues, analysis.turns || [], { exclusiveTurns });
-  const mapped = alignedMapping.map((cue, index) => {
-    const original = originalMapping[index];
-    return original.speakerConfidenceStatus === 'HIGH_CONFIDENCE' && (!cue.alignment || cue.speakerId === original.speakerId)
-      ? { ...cue, ...original, alignment: cue.alignment || original.alignment }
-      : cue;
-  });
+  const mapped = alignedMapping.map((cue, index) => chooseAlignedSpeakerCue(originalMapping[index], cue));
   const pending = mapped.map((cue, index) => cue.speakerConfidenceStatus !== 'HIGH_CONFIDENCE' && !cue.overlap && (cue.end - cue.start) >= 0.8 ? index : null).filter(Number.isInteger);
   if (pending.length && speechSegments.length && (analysis.speakers || []).filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length).length > 1) {
     const manifestPath = resolve(workDir, 'speaker-candidates.json'), embeddingPath = resolve(workDir, 'speaker-candidate-embeddings.json');
@@ -197,7 +192,10 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   }
   const cues = mapped.flatMap((cue, index) => splitCueAtSpeakerChanges({ ...cue, sourceText: sourceCues[index].text, text: translated[index].text }, analysis.turns || [], exclusiveTurns))
     .sort((a, b) => a.start - b.start || a.end - b.end);
-  if (cues.some(cue => cue.alignment?.level === 'word' || cue.translationSplit)) await atomicText(translatedSubtitle, toSrt(cues), { replace: true });
+  // Keep the user-facing translated SRT paired with the original SRT.
+  // Splits can change cue counts; overwriting the input would break a retry.
+  const alignedSubtitle = resolve(workDir, 'aligned-translated.srt');
+  await atomicText(alignedSubtitle, toSrt(cues), { replace: true });
   const report = {
     high: cues.filter(cue => cue.speakerConfidenceStatus === 'HIGH_CONFIDENCE').length,
     medium: cues.filter(cue => cue.speakerConfidenceStatus === 'MEDIUM_CONFIDENCE').length,
@@ -207,7 +205,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     wordTimestamps: speechWords.length,
     thresholds: threshold,
   };
-  const result = { stage: 'needs_review', workDir, sourceAudio, vocalsAudio, backgroundAudio, duration, diarizationDevice: analysis.diarization_device, embeddingDevice: analysis.embedding_device, exclusiveTurns, verifiedEngines, alignmentReport: report, turns: analysis.turns || [], speakers: analysis.speakers || [], cues, sourceSubtitle: originalSubtitle, translatedSubtitle };
+  const result = { stage: 'needs_review', workDir, sourceAudio, vocalsAudio, backgroundAudio, duration, diarizationDevice: analysis.diarization_device, embeddingDevice: analysis.embedding_device, exclusiveTurns, verifiedEngines, alignmentReport: report, turns: analysis.turns || [], speakers: analysis.speakers || [], cues, sourceSubtitle: originalSubtitle, translatedSubtitle, alignedSubtitle };
   progress(100, `Phân tích xong · ${report.high} câu tự ghép · ${report.medium} câu cần xác nhận · ${report.low} câu cần review`);
   return result;
 }
