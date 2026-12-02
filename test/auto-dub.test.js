@@ -17,8 +17,8 @@ async function waitFor(studio, id, statuses) {
   }
   throw Error(`Timed out waiting for ${statuses.join(', ')}`);
 }
-function video(root) {
-  const path = join(root, 'episode-01.mp4');
+function video(root, name = 'episode-01.mp4') {
+  const path = join(root, name);
   const result = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=10', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '2', '-c:v', 'libx264', '-c:a', 'aac', '-pix_fmt', 'yuv420p', path]);
   assert.equal(result.status, 0, result.stderr?.toString());
   return path;
@@ -51,14 +51,48 @@ test('SQLite migration adds dubbing checkpoints, speaker profiles and engine ver
   await studio.close();
   const db = new DatabaseSync(join(root, '.download-state/studio.sqlite'));
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
-    for (const table of ['voice_profiles', 'studio_speaker_assignments', 'studio_engine_checks']) {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+    for (const table of ['voice_profiles', 'studio_speaker_assignments', 'studio_engine_checks', 'studio_controls']) {
       assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
     }
     const columns = db.prepare('PRAGMA table_info(studio_jobs)').all().map(row => row.name);
     assert.ok(columns.includes('stage'));
     assert.ok(columns.includes('checkpoint'));
+    assert.ok(columns.includes('batch_id'));
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('series batch queue pauses between jobs and reports per-episode review progress', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-batch-'));
+  video(root); video(root, 'episode-02.mp4');
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => ({
+      workDir, duration: 2, sourceAudio: '', vocalsAudio: '', backgroundAudio: '', verifiedEngines: [],
+      speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 1, candidates: [], embedding: null }],
+      cues: [{ start: 0, end: 2, speakerId: 'SPEAKER_00', speakerConfidenceStatus: 'HIGH_CONFIDENCE', speakerConfirmed: true, text: 'Xin chào' }],
+    }),
+  });
+  const batchId = '123e4567-e89b-12d3-a456-426614174000';
+  try {
+    studio.setQueuePaused(true);
+    studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto', batchId });
+    studio.enqueue({ authorized: true, media: 'episode-02.mp4', kind: 'dub-auto', batchId });
+    await tick(60);
+    let snapshot = studio.snapshot();
+    assert.equal(snapshot.queuePaused, true);
+    assert.equal(snapshot.batches.find(batch => batch.id === batchId).queued, 2);
+    assert.equal(snapshot.jobs.filter(job => job.batchId === batchId && job.status === 'queued').length, 2);
+    studio.setQueuePaused(false);
+    const ids = snapshot.jobs.filter(job => job.batchId === batchId).map(job => job.id);
+    await Promise.all(ids.map(id => waitFor(studio, id, ['needs_review'])));
+    snapshot = studio.snapshot();
+    const batch = snapshot.batches.find(item => item.id === batchId);
+    assert.equal(snapshot.queuePaused, false);
+    assert.equal(batch.total, 2);
+    assert.equal(batch.needsReview, 2);
+    assert.equal(batch.failed, 0);
+  } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test('automatic multi-speaker review, preview, generation, single-cue regeneration and consent revocation', { timeout: 30000 }, async () => {
@@ -68,6 +102,7 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
   const translatedBefore = '1\n00:00:00,000 --> 00:00:01,800\nBản dịch đã lưu trước đó\n';
   writeFileSync(translatedSrt, translatedBefore);
   let generated = 0;
+  let generatedModelSettings = null;
   let batchPreviewCalls = 0;
   let activeBatchPreviews = 0, peakBatchPreviews = 0;
   const studio = createStudio(root, {
@@ -103,14 +138,16 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     },
     generateAutomaticDub: async (_file, output, checkpoint) => {
       generated++;
+      generatedModelSettings = checkpoint.speakerModels;
       writeFileSync(output, `dub:${checkpoint.cues[0].text}`);
     },
   });
   try {
-    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto', ttsMode: 'quality' });
     const reviewJob = await waitFor(studio, id, ['needs_review']);
     assert.equal(reviewJob.stage, 'needs_review');
     const review = studio.getSpeakerReview(id);
+    assert.equal(review.job.ttsMode, 'quality');
     assert.equal(review.speakers.length, 1);
     assert.equal(review.speakers[0].candidates.length, 2);
     assert.equal(review.speakers[0].candidates[1].candidateId, 'c01');
@@ -132,7 +169,8 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     ]);
     assert.equal(batchPreviewCalls, 3);
     assert.equal(peakBatchPreviews, 1);
-    const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues });
+    const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues, speakerModels: { SPEAKER_00: '8bit' } });
+    assert.equal(savedTimeline.speakers[0].model, '8bit');
     assert.match(savedTimeline.job.detail, /Đã xác nhận speaker cho 1 câu/);
     assert.equal(readFileSync(translatedSrt, 'utf8'), translatedBefore);
     const alignedSrt = join(root, '.download-state', 'dubbing', 'jobs', id, 'aligned-translated.srt');
@@ -159,6 +197,7 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     assert.equal(readFileSync(studio.safeVoicePreview(profileId), 'utf8'), 'preview:Xin chào. Đây là giọng thử tiếng Việt.');
     studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id });
     assert.equal((await waitFor(studio, id, ['done'])).status, 'done');
+    assert.deepEqual(generatedModelSettings, { SPEAKER_00: '8bit' });
     const output = input + '.studio-dub.mp4';
     assert.equal(readFileSync(output, 'utf8'), 'dub:Xin chào');
     assert.deepEqual(readFileSync(input), originalBytes);

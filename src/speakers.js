@@ -46,6 +46,88 @@ function textSimilarity(left, right) {
   return 1 - previous[b.length] / Math.max(a.length, b.length);
 }
 
+export function transcriptSimilarity(left, right) {
+  const a = normalizedSpeechText(left).join(''), b = normalizedSpeechText(right).join('');
+  if (!a || !b || Math.max(a.length, b.length) > 1000) return 0;
+  if (a === b) return 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    previous = current;
+  }
+  return Math.max(0, 1 - previous[b.length] / Math.max(a.length, b.length));
+}
+
+export function temporalSpeakerCoverage(cue, turns) {
+  const duration = Number(cue.end) - Number(cue.start);
+  if (!Number.isFinite(duration) || duration <= 0) return {};
+  return Object.fromEntries([...coverageBySpeaker(cue, turns)]
+    .map(([id, seconds]) => [id, Number(Math.min(1, seconds / duration).toFixed(3))]));
+}
+
+const confidentEmbeddingMatch = (matches, thresholds) => {
+  const ranked = (matches || []).filter(match => Number.isFinite(match?.score) && match.profileId).sort((a, b) => b.score - a.score);
+  const best = ranked[0], margin = best ? (ranked[1] ? best.score - ranked[1].score : 1) : 0;
+  return best && best.score >= thresholds.embedding && margin >= thresholds.embeddingMargin
+    ? { speakerId: best.profileId, score: best.score, margin }
+    : null;
+};
+
+export function addHybridSpeakerEvidence(cue, {
+  sourceTranscript = '', vocalsTranscript = '', sourceMatches = [], vocalsMatches = [],
+  vadCoverage = {},
+} = {}, { thresholds = speakerConfidenceThresholds(), transcriptThreshold = 0.75 } = {}) {
+  const sourceSimilarity = transcriptSimilarity(cue.sourceText || cue.text, sourceTranscript);
+  const vocalsSimilarity = transcriptSimilarity(cue.sourceText || cue.text, vocalsTranscript);
+  const transcriptAgreement = sourceTranscript && vocalsTranscript
+    ? transcriptSimilarity(sourceTranscript, vocalsTranscript) : null;
+  const sourceMatch = confidentEmbeddingMatch(sourceMatches, thresholds);
+  const vocalsMatch = confidentEmbeddingMatch(vocalsMatches, thresholds);
+  const transcriptConflict = sourceSimilarity >= transcriptThreshold && vocalsSimilarity >= transcriptThreshold &&
+    transcriptAgreement !== null && transcriptAgreement < 0.65;
+  const embeddingConflict = sourceMatch && vocalsMatch && sourceMatch.speakerId !== vocalsMatch.speakerId;
+  const assignedConflict = cue.speakerId && sourceMatch && vocalsMatch &&
+    sourceMatch.speakerId === vocalsMatch.speakerId && sourceMatch.speakerId !== cue.speakerId;
+  const conflict = Boolean(cue.overlap || transcriptConflict || embeddingConflict || assignedConflict);
+  const vocalsVad = Number(vadCoverage?.vocals?.speechCoverage ?? vadCoverage?.vocals);
+  const vadSupportsSpeech = Number.isFinite(vocalsVad) ? vocalsVad >= 0.15 : null;
+  const suggested = !conflict && !cue.speakerId && sourceMatch && vocalsMatch &&
+    sourceMatch.speakerId === vocalsMatch.speakerId &&
+    sourceSimilarity >= transcriptThreshold && vocalsSimilarity >= transcriptThreshold && vadSupportsSpeech !== false
+    ? sourceMatch.speakerId : null;
+  const evidence = {
+    sourceTranscriptSimilarity: Number(sourceSimilarity.toFixed(3)),
+    vocalsTranscriptSimilarity: Number(vocalsSimilarity.toFixed(3)),
+    transcriptAgreement: transcriptAgreement === null ? null : Number(transcriptAgreement.toFixed(3)),
+    sourceEmbedding: sourceMatch,
+    vocalsEmbedding: vocalsMatch,
+    embeddingTracksAgree: Boolean(sourceMatch && vocalsMatch && sourceMatch.speakerId === vocalsMatch.speakerId),
+    vadCoverage,
+    vadSupportsSpeech,
+    conflict,
+    decision: conflict ? 'conflict' : suggested ? 'corroborated_suggestion' :
+      (sourceSimilarity >= transcriptThreshold && vocalsSimilarity >= transcriptThreshold && sourceMatch && vocalsMatch && vadSupportsSpeech !== false ? 'corroborated' : 'insufficient'),
+    autoConfirmed: false,
+  };
+  if (conflict) return {
+    ...cue,
+    speakerId: null,
+    suggestedSpeakerId: null,
+    speakerIds: [...new Set([...(cue.speakerIds || []), cue.speakerId, sourceMatch?.speakerId, vocalsMatch?.speakerId].filter(Boolean))],
+    speakerConfirmed: false,
+    speakerConfidenceStatus: 'LOW_CONFIDENCE',
+    speakerConfidenceReason: 'hybrid_evidence_conflict',
+    hybridEvidence: evidence,
+  };
+  return {
+    ...cue,
+    ...(suggested ? { suggestedSpeakerId: suggested } : {}),
+    speakerConfidenceStatus: cue.speakerConfidenceStatus,
+    hybridEvidence: evidence,
+  };
+}
+
 // Correct bad subtitle offsets only when local ASR text gives a unique match.
 export function alignCuesToSpeech(cues, segments, { maxOffset = 12, minimumSimilarity = 0.82 } = {}) {
   const valid = (segments || []).filter(segment => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start && String(segment.text || '').trim());
@@ -385,6 +467,33 @@ export function rankProfileMatches(embedding, profiles) {
     }
     return { profileId: profile.id, label: profile.label || '', score: cosineSimilarity(embedding, candidate) };
   }).filter(match => match.score !== null).sort((a, b) => b.score - a.score);
+}
+
+export function rankSeriesProfileCentroids(embedding, profiles, { minimumQuality = 50 } = {}) {
+  const groups = new Map();
+  for (const profile of profiles || []) {
+    const name = String(profile.character_name || profile.characterName || '').trim();
+    const key = name.normalize('NFKC').toLocaleLowerCase();
+    if (!key || (Number(profile.quality) || 0) < minimumQuality) continue;
+    let vector = profile.embedding;
+    if (typeof vector === 'string') { try { vector = JSON.parse(vector); } catch { vector = null; } }
+    if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) continue;
+    if (!groups.has(key)) groups.set(key, { characterName: name, members: [] });
+    groups.get(key).members.push({ id: profile.id, embedding: vector });
+  }
+  const output = [];
+  for (const group of groups.values()) {
+    if (group.members.length < 2) continue;
+    const dimension = group.members[0].embedding.length;
+    const members = group.members.filter(member => member.embedding.length === dimension);
+    if (members.length < 2) continue;
+    const centroid = Array.from({ length: dimension }, (_, index) => members.reduce((sum, member) => sum + member.embedding[index], 0) / members.length);
+    const score = cosineSimilarity(embedding, centroid);
+    if (!Number.isFinite(score)) continue;
+    const nearest = rankProfileMatches(centroid, members)[0];
+    if (nearest) output.push({ characterName: group.characterName, score, profileId: nearest.profileId, sampleCount: members.length, profileIds: members.map(member => member.id) });
+  }
+  return output.sort((a, b) => b.score - a.score);
 }
 
 export function confidentProfileMatch(matches, minimumScore = 0.82, minimumMargin = 0.12) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create a locally synthesized, subtitle-timed Vietnamese voice track."""
 import array
+import gc
 import json
 import math
 import os
@@ -97,21 +98,50 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def cache_key(profile_id, text, reference_audio_hash="", reference_text=""):
+MODEL_IDS = {
+    '4bit': 'mlx-community/VoxCPM2-4bit',
+    '8bit': 'mlx-community/VoxCPM2-8bit',
+}
+MODE_DEFAULTS = {
+    'fast': ('4bit', 5),
+    'quality': ('8bit', 7),
+    'adaptive': ('4bit', 7),
+}
+
+
+def model_config(profile, mode='fast'):
+    if mode not in MODE_DEFAULTS:
+        raise RuntimeError('Chế độ VoxCPM2 không hợp lệ.')
+    default_model, default_steps = MODE_DEFAULTS[mode]
+    selected = str(profile.get('model') or 'auto').lower()
+    selected = default_model if selected in ('', 'auto') else selected
+    if selected not in MODEL_IDS:
+        raise RuntimeError('Speaker chọn model VoxCPM2 không hợp lệ.')
+    try:
+        steps = int(profile.get('inferenceTimesteps', default_steps))
+        cfg = float(profile.get('cfgValue', 2.0))
+    except (TypeError, ValueError):
+        raise RuntimeError('Tham số inference VoxCPM2 không hợp lệ.') from None
+    if not 1 <= steps <= 30 or not math.isfinite(cfg) or not 0 < cfg <= 10:
+        raise RuntimeError('Tham số inference VoxCPM2 ngoài giới hạn.')
+    return {'model': MODEL_IDS[selected], 'model_key': selected, 'inference_timesteps': steps, 'cfg_value': cfg}
+
+
+def cache_key(profile_id, text, reference_audio_hash='', reference_text='', model='mlx-community/VoxCPM2-4bit', inference_timesteps=7, cfg_value=2.0):
     transcript_hash = hashlib.sha256(reference_text.strip().encode("utf-8")).hexdigest()
-    raw = f"mlx-community/VoxCPM2-4bit\0{profile_id}\0{reference_audio_hash}\0{transcript_hash}\0{text.strip()}"
+    raw = f"{model}\0{profile_id}\0{reference_audio_hash}\0{transcript_hash}\0{inference_timesteps}\0{cfg_value}\0{text.strip()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def generate_clone(model, text, reference_audio, reference_text):
+def generate_clone(model, text, reference_audio, reference_text, inference_timesteps=7, cfg_value=2.0):
     if not reference_audio or not Path(reference_audio).is_file() or not reference_text.strip():
         raise RuntimeError("Thiếu reference audio hoặc transcript để clone giọng.")
     return next(iter(model.generate(
         text=text,
         ref_audio=reference_audio,
         ref_text=reference_text,
-        inference_timesteps=7,
-        cfg_value=2.0,
+        inference_timesteps=inference_timesteps,
+        cfg_value=cfg_value,
     )))
 
 
@@ -128,101 +158,182 @@ def main():
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg để tạo giọng đọc.")
-    model = None
-    say = None
-    mx = None
-    audits = {}
-    cache_hits = 0
-    generated_segments = 0
+    if engine not in ("voxcpm2", "voxcpm2-multi", "linh"):
+        raise RuntimeError("Engine lồng tiếng không hợp lệ.")
+    multi = engine == "voxcpm2-multi"
     started = time.perf_counter()
     cpu_started = resource.getrusage(resource.RUSAGE_SELF)
-    multi = engine == "voxcpm2-multi"
+    tts_mode = data.get("ttsMode", "fast")
     profiles = data.get("profiles", {}) if multi else {}
     cache_dir = Path(data.get("cacheDir", "")) if multi else None
-    if engine == "voxcpm2" or multi:
-        if multi:
-            if not isinstance(profiles, dict) or not cache_dir:
-                raise RuntimeError("Thiếu voice profile hoặc thư mục cache.")
-            for cue in cues:
-                profile = profiles.get(str(cue.get("speakerId", "")))
-                if not profile or not profile.get("id") or not profile.get("referenceAudio") or not Path(profile.get("referenceAudio", "")).is_file() or not str(profile.get("referenceText", "")).strip():
-                    raise RuntimeError("Có câu thoại chưa ánh xạ tới voice profile đã duyệt.")
-                if profile["id"] not in audits:
-                    profile["referenceAudioSHA256"] = file_hash(profile["referenceAudio"])
-                    profile["referenceTextSHA256"] = hashlib.sha256(str(profile["referenceText"]).strip().encode("utf-8")).hexdigest()
-                    audits[profile["id"]] = {
-                        "profile_id": profile["id"],
-                        "speaker_id": str(cue.get("speakerId", "")),
-                        "reference_audio_sha256": profile["referenceAudioSHA256"],
-                        "reference_text_sha256": profile["referenceTextSHA256"],
-                        "reference_text_characters": len(str(profile["referenceText"]).strip()),
-                        "reference_audio_passed_to_model": True,
-                        "reference_text_passed_to_model": True,
-                        "conditioning": "VoxCPM2 reference audio + exact transcript",
-                        "generation_calls": 0,
-                        "cache_hits": 0,
-                    }
-            cache_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            reference_audio = data.get("referenceAudio")
-            reference_text = str(data.get("referenceText", "")).strip()
-            if not reference_audio or not Path(reference_audio).is_file() or not reference_text:
-                raise RuntimeError("Thiếu file mẫu giọng đã chuẩn bị hoặc lời thoại mẫu.")
-        reference_audio = data.get("referenceAudio")
-        try:
-            import mlx.core as mx
-            from mlx_audio.audio_io import write as audio_write
-            from mlx_audio.tts.utils import load_model
-            model = load_model("mlx-community/VoxCPM2-4bit")
-            mx.metal.reset_peak_memory()
-        except Exception as error:
-            raise RuntimeError("Không thể tải VoxCPM2. Kiểm tra npm run setup:voxcpm và kết nối tải model lần đầu.") from error
-    elif engine == "linh":
+    if multi and (not isinstance(profiles, dict) or not str(data.get("cacheDir", ""))):
+        raise RuntimeError("Thiếu voice profile hoặc thư mục cache.")
+    if engine == "linh":
         say = shutil.which("say") or "/usr/bin/say"
         if not Path(say).is_file():
             raise RuntimeError("Không tìm thấy giọng đọc macOS (say).")
         voice = os.environ.get("STUDIO_TTS_VOICE", "Linh")
     else:
-        raise RuntimeError("Engine lồng tiếng không hợp lệ.")
+        say = None
+
+    audits = {}
+    tasks = []
+    for index, cue in enumerate(cues, start=1):
+        text = str(cue.get("text", "")).strip()
+        try:
+            start, end = float(cue.get("start", 0)), float(cue.get("end", 0))
+        except (TypeError, ValueError):
+            raise RuntimeError(f"Câu {index} có timestamp không hợp lệ.") from None
+        if not text or not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end > duration:
+            raise RuntimeError(f"Câu {index} trống hoặc có timestamp ngoài video; không bỏ qua câu thoại.")
+        if engine == "linh":
+            tasks.append({'index': index, 'cue': cue, 'text': text, 'start': start, 'end': end})
+            continue
+        profile = profiles.get(str(cue.get("speakerId", ""))) if multi else {
+            'id': 'manual', 'referenceAudio': data.get('referenceAudio'),
+            'referenceText': str(data.get('referenceText', '')).strip(),
+            'model': data.get('speakerModel', 'auto'),
+        }
+        if not profile or not profile.get("id") or not profile.get("referenceAudio") or not Path(profile.get("referenceAudio", "")).is_file() or not str(profile.get("referenceText", "")).strip():
+            raise RuntimeError("Có câu thoại chưa ánh xạ tới voice profile đã duyệt hoặc thiếu reference.")
+        config = model_config(profile, tts_mode)
+        reference_text = str(profile["referenceText"]).strip()
+        reference_hash = file_hash(profile["referenceAudio"])
+        if profile["id"] not in audits:
+            audits[profile["id"]] = {
+                "profile_id": profile["id"], "speaker_id": str(cue.get("speakerId", "")),
+                "reference_audio_sha256": reference_hash,
+                "reference_text_sha256": hashlib.sha256(reference_text.encode("utf-8")).hexdigest(),
+                "reference_text_characters": len(reference_text),
+                "reference_audio_passed_to_model": True, "reference_text_passed_to_model": True,
+                "conditioning": "VoxCPM2 reference audio + exact transcript",
+                "models": [], "generation_calls": 0, "cache_hits": 0,
+            }
+        audit = audits[profile["id"]]
+        if config["model"] not in audit["models"]:
+            audit["models"].append(config["model"])
+        parameters = {'inference_timesteps': config['inference_timesteps'], 'cfg_value': config['cfg_value']}
+        cached = None
+        if multi:
+            cached = cache_dir / f"{profile['id']}-{cache_key(profile['id'], text, reference_hash, reference_text, config['model'], **parameters)}.wav"
+        tasks.append({
+            'index': index, 'cue': cue, 'text': text, 'start': start, 'end': end,
+            'profile': profile, 'reference_text': reference_text, 'config': config,
+            'cache': cached, 'parameters': parameters,
+        })
+    if multi:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
     clips = []
+    cache_hits = 0
+    generated_segments = 0
+    model_metrics = []
+    models_used = []
+    mx = None
     with tempfile.TemporaryDirectory(prefix="studio-tts-") as temp:
         folder = Path(temp)
-        for index, cue in enumerate(cues, start=1):
-            text = str(cue.get("text", "")).strip()
-            start, end = float(cue.get("start", 0)), float(cue.get("end", 0))
-            if not text or start < 0 or end <= start or start >= duration:
-                continue
-            raw_path, wav_path = folder / f"{index:05d}-raw.wav", folder / f"{index:05d}.wav"
-            selected_engine = "voxcpm2" if multi else engine
-            profile = profiles.get(str(cue.get("speakerId", "")), {}) if multi else {}
-            reference_audio = profile.get("referenceAudio") if multi else data.get("referenceAudio")
-            reference_text = str(profile.get("referenceText", "")).strip() if multi else str(data.get("referenceText", "")).strip()
-            cached = cache_dir / f"{profile['id']}-{cache_key(profile['id'], text, profile.get('referenceAudioSHA256', ''), reference_text)}.wav" if multi else None
-            if multi and cached.is_file():
-                shutil.copyfile(cached, raw_path)
-                cache_hits += 1
-                audits[profile["id"]]["cache_hits"] += 1
-            elif selected_engine == "voxcpm2":
+        if engine != "linh":
+            groups = {}
+            for task in tasks:
+                groups.setdefault(task['config']['model'], []).append(task)
+            completed = 0
+            for model_name, group in groups.items():
+                if model_name not in models_used:
+                    models_used.append(model_name)
+                pending = []
+                for task in group:
+                    cache_path = task['cache']
+                    if cache_path and cache_path.is_file():
+                        try:
+                            if not read_clip(cache_path):
+                                raise RuntimeError("Empty cached audio")
+                            task['audio_path'] = cache_path
+                            cache_hits += 1
+                            audits[task['profile']['id']]['cache_hits'] += 1
+                            completed += 1
+                            print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
+                            continue
+                        except (OSError, RuntimeError, wave.Error):
+                            cache_path.unlink(missing_ok=True)
+                    pending.append(task)
+                if not pending:
+                    continue
                 try:
-                    result = generate_clone(model, text, reference_audio, reference_text)
-                    audio_write(str(raw_path), result.audio, result.sample_rate)
-                    generated_segments += 1
-                    if multi:
-                        audits[profile["id"]]["generation_calls"] += 1
+                    import mlx.core as mx
+                    from mlx_audio.audio_io import write as audio_write
+                    from mlx_audio.tts.utils import load_model
+                    mx.reset_peak_memory()
+                    load_started = time.perf_counter()
+                    model_instance = load_model(model_name)
+                    load_seconds = time.perf_counter() - load_started
                 except Exception as error:
-                    raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index}.") from error
-            else:
+                    raise RuntimeError(f"Không thể nạp {model_name}; không tự chuyển sang model khác.") from error
+                generation_started = time.perf_counter()
+                group_calls = 0
+                try:
+                    for task in pending:
+                        index = task['index']
+                        raw_path = folder / f"{index:05d}-raw.wav"
+                        try:
+                            result = generate_clone(
+                                model_instance, task['text'], task['profile']['referenceAudio'],
+                                task['reference_text'], task['config']['inference_timesteps'],
+                                task['config']['cfg_value'],
+                            )
+                            audio_write(str(raw_path), result.audio, result.sample_rate)
+                            if not raw_path.is_file() or raw_path.stat().st_size <= 44:
+                                raise RuntimeError("VoxCPM2 returned an empty segment.")
+                            if task['cache']:
+                                cache_tmp = task['cache'].with_name(task['cache'].stem + f".{os.getpid()}.part.wav")
+                                try:
+                                    run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(raw_path), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(cache_tmp)])
+                                    if not read_clip(cache_tmp):
+                                        raise RuntimeError("VoxCPM2 returned an empty segment.")
+                                    os.replace(cache_tmp, task['cache'])
+                                    task['audio_path'] = task['cache']
+                                finally:
+                                    cache_tmp.unlink(missing_ok=True)
+                            else:
+                                task['audio_path'] = raw_path
+                            group_calls += 1
+                            generated_segments += 1
+                            audits[task['profile']['id']]['generation_calls'] += 1
+                        except Exception as error:
+                            raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index} bằng {model_name}.") from error
+                        completed += 1
+                        print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
+                finally:
+                    metal_peak = int(mx.get_peak_memory())
+                    del model_instance
+                    gc.collect()
+                    mx.metal.clear_cache()
+                group_config = group[0]['config']
+                model_metrics.append({
+                    'model': model_name, 'load_seconds': round(load_seconds, 3),
+                    'generation_seconds': round(time.perf_counter() - generation_started, 3),
+                    'generation_calls': group_calls, 'inference_timesteps': sorted({t['config']['inference_timesteps'] for t in group}),
+                    'cfg_values': sorted({t['config']['cfg_value'] for t in group}), 'metal_peak_bytes': metal_peak,
+                })
+
+        for task in tasks:
+            index = task['index']
+            cue = task['cue']
+            raw_path, wav_path = folder / f"{index:05d}-raw.wav", folder / f"{index:05d}.wav"
+            if engine == "linh":
                 aiff = folder / f"{index:05d}.aiff"
-                run([say, "-v", voice, "-r", "190", "-o", str(aiff), text])
-                raw_path = aiff
-            run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(raw_path), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
-            if multi and not cached.is_file():
-                shutil.copyfile(wav_path, cached)
+                run([say, "-v", voice, "-r", "190", "-o", str(aiff), task['text']])
+                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(aiff), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
+            elif task.get('cache'):
+                shutil.copyfile(task['audio_path'], wav_path)
+            else:
+                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(task['audio_path']), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
             samples = read_clip(wav_path)
-            window = max(0.15, end - start)
+            if not samples or max(abs(sample) for sample in samples) < 100:
+                raise RuntimeError(f"Câu {index} không có âm thanh đọc được.")
+            window = max(0.15, task['end'] - task['start'])
             speed = len(samples) / (RATE * window)
             if speed > 1.04:
-                limit = 1.5 if multi else 2.0
+                limit = 1.5 if engine == "voxcpm2-multi" else 2.0
                 if speed > limit:
                     raise RuntimeError(f"Cue {index} dài hơn thời lượng phụ đề. Hãy rút gọn hoặc dịch lại câu thoại trước khi tăng tốc giọng.")
                 fast_path = folder / f"{index:05d}-fast.wav"
@@ -230,28 +341,29 @@ def main():
                 samples = read_clip(fast_path)
                 if len(samples) > RATE * window * 1.04:
                     raise RuntimeError(f"Cue {index} không thể căn vừa thời lượng. Hãy rút gọn câu dịch rồi thử lại.")
-            clips.append((start, crossfade(samples)))
-            if multi:
-                print(f"STUDIO_PROGRESS={round(index / len(cues) * 100)}", flush=True)
-    if not clips:
-        raise RuntimeError("Không có câu phụ đề tiếng Việt để đọc.")
-    write_track(output_path, clips, duration)
+            clips.append((task['start'], crossfade(samples)))
+        if len(clips) != len(cues):
+            raise RuntimeError(f"Chỉ tạo được {len(clips)}/{len(cues)} câu thoại; không xuất video thiếu câu.")
+        write_track(output_path, clips, duration)
     cpu_finished = resource.getrusage(resource.RUSAGE_SELF)
     peak_rss = cpu_finished.ru_maxrss
     metrics = {
-        "model": "mlx-community/VoxCPM2-4bit" if multi or engine == "voxcpm2" else "macOS say",
-        "engine": engine,
+        "model": models_used[0] if len(models_used) == 1 else (models_used or ["macOS say"]),
+        "engine": engine, "tts_mode": tts_mode,
         "voice_clone": engine in ("voxcpm2", "voxcpm2-multi"),
         "hardware_arch": platform.machine(),
         "audio_duration_seconds": duration,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
         "cpu_seconds": round((cpu_finished.ru_utime + cpu_finished.ru_stime) - (cpu_started.ru_utime + cpu_started.ru_stime), 3),
         "peak_rss_bytes": int(peak_rss if sys.platform == "darwin" else peak_rss * 1024),
-        "metal_peak_bytes": int(mx.metal.get_peak_memory()) if mx is not None else 0,
+        "metal_peak_bytes": max((row['metal_peak_bytes'] for row in model_metrics), default=0),
         "metal_active_bytes": int(mx.metal.get_active_memory()) if mx is not None else 0,
         "generation_calls": generated_segments,
         "cache_hits": cache_hits,
+        "models_used": models_used,
+        "model_metrics": model_metrics,
         "speaker_references": list(audits.values()),
+        "cues_expected": len(cues), "cues_in_output": len(clips),
     }
     metrics_path = Path(data.get("metricsPath") or str(output_path) + ".metrics.json")
     metrics_path.parent.mkdir(parents=True, exist_ok=True)

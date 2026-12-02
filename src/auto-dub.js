@@ -2,10 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile, unlink, link, rename, copyFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseSrt, toSrt, translateCues, ollamaRequest, unloadOllama } from './subtitles.js';
-import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from './speakers.js';
+import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from './speakers.js';
 import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -58,6 +58,65 @@ async function transcribeCandidates(candidates, workDir, opts, { signal } = {}) 
   const result = JSON.parse(await readFile(output, 'utf8'));
   await atomicText(cachePath, JSON.stringify({ cacheKey, results: result.results || [] }), { replace: true });
   return new Map((result.results || []).map(item => [item.candidate_key || item.candidate_id, item]));
+}
+
+async function transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDir, opts, { signal, progress } = {}) {
+  if (!targets.length) return [];
+  const paths = [sourceAudio, vocalsAudio];
+  const audioStats = paths.map(path => {
+    const { size, mtimeMs } = statSync(path);
+    return { path, size, mtimeMs };
+  });
+  const cacheKey = createHash('sha256').update(JSON.stringify({ model: opts.whisperModel, language: opts.source, audio: audioStats, targets })).digest('hex');
+  const cachePath = resolve(workDir, 'hybrid-targeted-asr-cache.json');
+  if (existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (cached.cacheKey === cacheKey) return cached.results || [];
+    } catch {}
+  }
+  const input = resolve(workDir, 'hybrid-targeted-asr.json');
+  const output = resolve(workDir, 'hybrid-targeted-asr-output.json');
+  await atomicText(input, JSON.stringify({ tracks: { source: sourceAudio, vocals: vocalsAudio }, targets }), { replace: true });
+  progress?.(0, 'Whisper kiểm tra ' + targets.length + ' câu yếu trên audio gốc và vocals');
+  await run(pythonPath(), [resolve(project, 'scripts/transcribe_targeted.py'), input, output, '--model', opts.whisperModel, '--language', opts.source], { signal, timeout: 6 * 3600000 });
+  const result = JSON.parse(await readFile(output, 'utf8'));
+  await atomicText(cachePath, JSON.stringify({ cacheKey, results: result.targets || [] }), { replace: true });
+  return result.targets || [];
+}
+
+async function embedReviewTargets(audio, trackName, targets, workDir, { signal } = {}) {
+  if (!targets.length) return [];
+  const stats = statSync(audio);
+  const cacheKey = createHash('sha256').update(JSON.stringify({ stage: 'ecapa', trackName, audio, size: stats.size, mtimeMs: stats.mtimeMs, targets })).digest('hex');
+  const cachePath = resolve(workDir, `hybrid-${trackName}-embedding-cache.json`);
+  if (existsSync(cachePath)) {
+    try { const cached = JSON.parse(await readFile(cachePath, 'utf8')); if (cached.cacheKey === cacheKey && cached.results?.length === targets.length) return cached.results; } catch {}
+  }
+  const manifest = resolve(workDir, 'hybrid-' + trackName + '-embedding-input.json');
+  const output = resolve(workDir, 'hybrid-' + trackName + '-embedding-output.json');
+  await atomicText(manifest, JSON.stringify({ segments: targets.map(target => ({ start: target.start, end: target.end })) }), { replace: true });
+  await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'embed-segments', audio, manifest, output], { signal, timeout: 6 * 3600000 });
+  const result = JSON.parse(await readFile(output, 'utf8')).embeddings || [];
+  await atomicText(cachePath, JSON.stringify({ cacheKey, results: result }), { replace: true });
+  return result;
+}
+
+async function detectReviewVad(audio, trackName, targets, workDir, { signal } = {}) {
+  if (!targets.length) return [];
+  const stats = statSync(audio);
+  const cacheKey = createHash('sha256').update(JSON.stringify({ stage: 'vad-energy', trackName, audio, size: stats.size, mtimeMs: stats.mtimeMs, targets })).digest('hex');
+  const cachePath = resolve(workDir, `hybrid-${trackName}-vad-cache.json`);
+  if (existsSync(cachePath)) {
+    try { const cached = JSON.parse(await readFile(cachePath, 'utf8')); if (cached.cacheKey === cacheKey && cached.results?.length === targets.length) return cached.results; } catch {}
+  }
+  const manifest = resolve(workDir, 'hybrid-' + trackName + '-vad-input.json');
+  const output = resolve(workDir, 'hybrid-' + trackName + '-vad-output.json');
+  await atomicText(manifest, JSON.stringify({ segments: targets.map(target => ({ start: target.start, end: target.end })) }), { replace: true });
+  await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'vad-segments', audio, manifest, output], { signal, timeout: 6 * 3600000 });
+  const result = JSON.parse(await readFile(output, 'utf8')).segments || [];
+  await atomicText(cachePath, JSON.stringify({ cacheKey, results: result }), { replace: true });
+  return result;
 }
 
 export async function prepareAutomaticDub(file, originalSubtitle, translatedSubtitle, opts, { signal, progress = () => {}, workDir, profiles = [] } = {}) {
@@ -138,6 +197,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
       await atomicText(analysisPath, JSON.stringify(analysis), { replace: true });
     }
     speaker.matches = rankProfileMatches(speaker.embedding, profiles).slice(0, 3);
+    speaker.seriesMatchSuggestions = rankSeriesProfileCentroids(speaker.embedding, profiles).slice(0, 3);
   }
   let translated;
   if (existsSync(translatedSubtitle)) {
@@ -176,20 +236,105 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   const alignedSourceCues = speechWords.length ? alignCuesToWords(sourceCues, { segments: speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
   const alignedMapping = mapCuesToSpeakers(alignedSourceCues, analysis.turns || [], { exclusiveTurns });
   const mapped = alignedMapping.map((cue, index) => chooseAlignedSpeakerCue(originalMapping[index], cue));
-  const pending = mapped.map((cue, index) => cue.speakerConfidenceStatus !== 'HIGH_CONFIDENCE' && !cue.overlap && (cue.end - cue.start) >= 0.8 ? index : null).filter(Number.isInteger);
-  if (pending.length && speechSegments.length && (analysis.speakers || []).filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length).length > 1) {
-    const manifestPath = resolve(workDir, 'speaker-candidates.json'), embeddingPath = resolve(workDir, 'speaker-candidate-embeddings.json');
-    const spans = pending.map(index => ({ start: Math.max(0, mapped[index].start - 0.15), end: Math.min(duration, mapped[index].end + 0.15) }));
-    await atomicText(manifestPath, JSON.stringify({ segments: spans }), { replace: true });
-    await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'embed-segments', vocalsAudio, manifestPath, embeddingPath], { signal, timeout: 6 * 3600000 });
-    const vectors = JSON.parse(await readFile(embeddingPath, 'utf8')).embeddings || [];
-    const speakerReferences = analysis.speakers.filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length).map(speaker => ({ id: speaker.speaker_id, embedding: speaker.embedding }));
-    for (const [position, index] of pending.entries()) {
-      const matches = rankProfileMatches(vectors[position], speakerReferences);
-      mapped[index] = applySpeakerEmbeddingEvidence(mapped[index], matches, { thresholds: threshold });
-    }
-    if (!verifiedEngines.includes('speechbrain')) verifiedEngines.push('speechbrain');
+  const targetedReasons = new Set(['no_diarized_speech', 'low_temporal_coverage']);
+  const targetedIndices = mapped.map((cue, index) => targetedReasons.has(cue.speakerConfidenceReason) ? index : null).filter(Number.isInteger);
+  const targetedReasonCounts = targetedIndices.reduce((counts, index) => {
+    const reason = mapped[index].speakerConfidenceReason || 'unspecified';
+    counts[reason] = (counts[reason] || 0) + 1;
+    return counts;
+  }, {});
+  const targets = targetedIndices.map(index => ({ index, start: mapped[index].start, end: mapped[index].end, text: sourceCues[index].text }));
+  const targetedResults = await transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDir, opts, {
+    signal, progress: (p, text) => progress(52 + Math.round(p * 0.08), text),
+  });
+  if (targetedResults.length && !verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
+  const targetedByIndex = new Map();
+  for (const item of targetedResults) {
+    if (!targetedByIndex.has(item.index)) targetedByIndex.set(item.index, {});
+    targetedByIndex.get(item.index)[item.track] = item;
   }
+  let targetWordAlignments = 0;
+  for (const index of targetedIndices) {
+    const evidence = targetedByIndex.get(index) || {};
+    const sourceText = evidence.source?.transcript || '';
+    const vocalsText = evidence.vocals?.transcript || '';
+    const sourceScore = transcriptSimilarity(sourceCues[index].text, sourceText);
+    const vocalsScore = transcriptSimilarity(sourceCues[index].text, vocalsText);
+    const trackAgreement = sourceText && vocalsText ? transcriptSimilarity(sourceText, vocalsText) : 0;
+    if (sourceScore < 0.75 || vocalsScore < 0.75 || trackAgreement < 0.65) continue;
+    const best = sourceScore >= vocalsScore ? evidence.source : evidence.vocals;
+    const aligned = alignCuesToWords([sourceCues[index]], { segments: [], words: best?.words || [] })[0];
+    if (!aligned.alignment || aligned.alignment.level !== 'word') continue;
+    targetWordAlignments++;
+    const remapped = mapCuesToSpeakers([aligned], analysis.turns || [], { exclusiveTurns })[0];
+    const previous = mapped[index];
+    const previousSuggestion = previous.speakerId || previous.suggestedSpeakerId;
+    if (previousSuggestion && remapped.speakerId && previousSuggestion !== remapped.speakerId) {
+      mapped[index] = {
+        ...previous, speakerId: null, suggestedSpeakerId: null,
+        speakerIds: [...new Set([...(previous.speakerIds || []), previousSuggestion, remapped.speakerId])],
+        speakerConfirmed: false, speakerConfidenceStatus: 'LOW_CONFIDENCE',
+        speakerConfidenceReason: 'hybrid_evidence_conflict',
+      };
+    } else if (remapped.speakerId) {
+      mapped[index] = { ...remapped, alignment: aligned.alignment, sourceText: sourceCues[index].text };
+    }
+  }
+  const reviewIndices = mapped.map((cue, index) => {
+    const selectedLow = targetedReasons.has(cue.speakerConfidenceReason);
+    const proposedMedium = cue.speakerConfidenceStatus === 'MEDIUM_CONFIDENCE' && Boolean(cue.speakerId || cue.suggestedSpeakerId);
+    return !cue.overlap && (selectedLow || proposedMedium) ? index : null;
+  }).filter(Number.isInteger);
+  const embeddingTargets = reviewIndices.map(index => ({ index, start: mapped[index].start, end: mapped[index].end }));
+  const embeddingEligible = embeddingTargets.filter(target => target.end - target.start >= 0.8);
+  const sourceVectors = await embedReviewTargets(sourceAudio, 'source', embeddingEligible, workDir, { signal });
+  const vocalsVectors = await embedReviewTargets(vocalsAudio, 'vocals', embeddingEligible, workDir, { signal });
+  const sourceVad = await detectReviewVad(sourceAudio, 'source', reviewIndices.map(index => ({ start: mapped[index].start, end: mapped[index].end })), workDir, { signal });
+  const vocalsVad = await detectReviewVad(vocalsAudio, 'vocals', reviewIndices.map(index => ({ start: mapped[index].start, end: mapped[index].end })), workDir, { signal });
+  if (embeddingEligible.length && !verifiedEngines.includes('speechbrain')) verifiedEngines.push('speechbrain');
+  const speakerReferences = (analysis.speakers || [])
+    .filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length)
+    .map(speaker => ({ id: speaker.speaker_id, embedding: speaker.embedding }));
+  const embeddingPosition = new Map(embeddingEligible.map((target, position) => [target.index, position]));
+  const reviewPosition = new Map(reviewIndices.map((index, position) => [index, position]));
+  let corroboratedCount = 0, conflictCount = 0, mediumAnalyzed = 0, mediumEmbeddingEligible = 0;
+  for (const index of reviewIndices) {
+    const cue = mapped[index];
+    if (cue.speakerConfidenceStatus === 'MEDIUM_CONFIDENCE' && (cue.speakerId || cue.suggestedSpeakerId)) {
+      mediumAnalyzed++;
+      if (embeddingPosition.has(index)) mediumEmbeddingEligible++;
+    }
+    const asr = targetedByIndex.get(index) || {};
+    const sourceWords = speechWords.filter(word => word.start < cue.end && word.end > cue.start);
+    const sourceTranscript = asr.source?.transcript || sourceWords.map(word => word.word).join('').trim();
+    const vocalsTranscript = asr.vocals?.transcript || '';
+    const position = embeddingPosition.get(index);
+    const sourceMatches = position === undefined ? [] : rankProfileMatches(sourceVectors[position], speakerReferences);
+    const vocalsMatches = position === undefined ? [] : rankProfileMatches(vocalsVectors[position], speakerReferences);
+    const vadIndex = reviewPosition.get(index);
+    const enriched = addHybridSpeakerEvidence(cue, {
+      sourceTranscript, vocalsTranscript, sourceMatches, vocalsMatches,
+      vadCoverage: { source: sourceVad[vadIndex] || null, vocals: vocalsVad[vadIndex] || null, diarization: temporalSpeakerCoverage(cue, analysis.turns || []) },
+    }, { thresholds: threshold });
+    mapped[index] = enriched;
+    if (enriched.hybridEvidence?.decision === 'conflict') conflictCount++;
+    if (['corroborated', 'corroborated_suggestion'].includes(enriched.hybridEvidence?.decision)) corroboratedCount++;
+  }
+  const hybridReport = {
+    targetedAsrCues: targetedIndices.length,
+    targetedReasons: targetedReasonCounts,
+    targetedTrackRuns: targetedResults.length,
+    targetedWordAlignments: targetWordAlignments,
+    sourceAndVocalsEmbeddings: embeddingEligible.length,
+    vadAnalyzedCues: reviewIndices.length,
+    mediumSuggestionsAnalyzed: mediumAnalyzed,
+    mediumEmbeddingsEligible: mediumEmbeddingEligible,
+    mediumTooShortForEmbedding: mediumAnalyzed - mediumEmbeddingEligible,
+    corroborated: corroboratedCount,
+    conflictsForReview: conflictCount,
+    autoConfirmedByHybrid: 0,
+    threshold: { transcript: 0.75, embedding: threshold.embedding, embeddingMargin: threshold.embeddingMargin },
+  };
   const cues = mapped.flatMap((cue, index) => splitCueAtSpeakerChanges({ ...cue, sourceText: sourceCues[index].text, text: translated[index].text }, analysis.turns || [], exclusiveTurns))
     .sort((a, b) => a.start - b.start || a.end - b.end);
   // Keep the user-facing translated SRT paired with the original SRT.
@@ -204,6 +349,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     exclusiveDiarization: Boolean(analysis.exclusive_diarization_verified),
     wordTimestamps: speechWords.length,
     thresholds: threshold,
+    hybrid: hybridReport,
   };
   const result = { stage: 'needs_review', workDir, sourceAudio, vocalsAudio, backgroundAudio, duration, diarizationDevice: analysis.diarization_device, embeddingDevice: analysis.embedding_device, exclusiveTurns, verifiedEngines, alignmentReport: report, turns: analysis.turns || [], speakers: analysis.speakers || [], cues, sourceSubtitle: originalSubtitle, translatedSubtitle, alignedSubtitle };
   progress(100, `Phân tích xong · ${report.high} câu tự ghép · ${report.medium} câu cần xác nhận · ${report.low} câu cần review`);
@@ -221,7 +367,10 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     if (!clone) continue;
     const profile = assignments[cue.speakerId];
     if (!profile?.id || !profile.referenceAudio || !trimText(profile.referenceText)) throw Error(`Speaker ${cue.speakerId} chưa có voice profile đã duyệt.`);
-    profiles[cue.speakerId] = { id: profile.id, referenceAudio: profile.referenceAudio, referenceText: profile.referenceText };
+    profiles[cue.speakerId] = {
+      id: profile.id, referenceAudio: profile.referenceAudio, referenceText: profile.referenceText,
+      model: checkpoint.speakerModels?.[cue.speakerId] || 'auto',
+    };
   }
   const workDir = checkpoint.workDir;
   if (!existsSync(checkpoint.backgroundAudio)) throw Error('Không tìm thấy track nhạc nền đã checkpoint; thử lại tác vụ để phân tích lại.');
@@ -231,7 +380,7 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
   await mkdir(cacheDir, { recursive: true });
   const manifest = resolve(workDir, 'multispeaker.json'), voiceTrack = resolve(workDir, 'voice.wav'), voiceMetrics = `${voiceTrack}.metrics.json`;
   const temp = `${output}.${randomUUID()}.part.mp4`;
-  await writeFile(manifest, JSON.stringify({ duration: checkpoint.duration, cues: checkpoint.cues, profiles, cacheDir, metricsPath: voiceMetrics }));
+  await writeFile(manifest, JSON.stringify({ duration: checkpoint.duration, cues: checkpoint.cues, profiles, cacheDir, metricsPath: voiceMetrics, ttsMode: opts.ttsMode || 'fast' }));
   try {
     const voiceStarted = performance.now();
     progress(5, clone ? 'VoxCPM2 đang tạo giọng theo từng speaker' : 'Đang tạo giọng tổng hợp local (không clone)');
@@ -290,22 +439,6 @@ export async function previewAutomaticVoice(profile, text, output, { signal, cac
   }
 }
 
-function normalizedSpeechText(value) {
-  return String(value || '').normalize('NFC').toLocaleLowerCase('vi').replace(/[^\p{L}\p{N}]/gu, '');
-}
-
-function transcriptSimilarity(expected, recognized) {
-  const left = normalizedSpeechText(expected), right = normalizedSpeechText(recognized);
-  if (!left || !right) return 0;
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= left.length; i++) {
-    const current = [i];
-    for (let j = 1; j <= right.length; j++) current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
-    previous = current;
-  }
-  return Math.round(100 * Math.max(0, 1 - previous[right.length] / Math.max(left.length, right.length)));
-}
-
 /** Generate and score several reference candidates in one VoxCPM2 worker/model load. */
 export async function previewAutomaticVoiceCandidates(candidates, text, { signal, cacheDir } = {}) {
   const phrase = trimText(text);
@@ -347,7 +480,7 @@ export async function previewAutomaticVoiceCandidates(candidates, text, { signal
       const voiceCheck = verification.get(candidate.id) || null;
       const recognized = transcripts.get(candidate.id) || {};
       const referenceAudit = metrics.speaker_references?.find(item => item.profile_id === candidate.id) || null;
-      const intelligibility = transcriptSimilarity(phrase, recognized.transcript);
+      const intelligibility = Math.round(100 * transcriptSimilarity(phrase, recognized.transcript));
       const likeness = Number.isFinite(voiceCheck?.cosine_similarity) ? Math.max(0, Math.min(1, (voiceCheck.cosine_similarity + 1) / 2)) * 100 : null;
       const quality = Math.max(0, Math.min(100, Number(candidate.quality) || 0));
       const score = likeness == null

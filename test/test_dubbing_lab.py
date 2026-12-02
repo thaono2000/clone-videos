@@ -3,6 +3,8 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import wave
+import array
 from pathlib import Path
 
 spec=importlib.util.spec_from_file_location('dubbing_lab', Path(__file__).resolve().parents[1]/'scripts'/'dubbing_lab.py')
@@ -36,5 +38,20 @@ class DubbingLabTest(unittest.TestCase):
             with self.assertRaises(ValueError): lab.read_job(path,'unknown')
     def test_invalid_spans(self):
         self.assertFalse(lab.valid_span({'start':2,'end':1}));self.assertFalse(lab.valid_span({'start':None,'end':2}))
+
+    def test_energy_vad_detects_silence_and_speech_in_requested_windows(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('speaker_pipeline', Path(__file__).resolve().parents[1]/'scripts'/'speaker_pipeline.py')
+        pipeline = importlib.util.module_from_spec(spec); spec.loader.exec_module(pipeline)
+        with tempfile.TemporaryDirectory() as folder:
+            audio_path = Path(folder)/'vad.wav'
+            frames = array.array('h')
+            for second in range(3):
+                for index in range(16000):
+                    frames.append(9000 if second == 1 and (index // 160) % 2 == 0 else (-9000 if second == 1 else 0))
+            with wave.open(str(audio_path), 'wb') as audio:
+                audio.setnchannels(1); audio.setsampwidth(2); audio.setframerate(16000); audio.writeframes(frames.tobytes())
+            results = pipeline.detect_vad_segments(audio_path, [{'start':0,'end':1},{'start':1,'end':2},{'start':2,'end':3}])
+            self.assertEqual([item['speechCoverage'] for item in results], [0.0, 1.0, 0.0])
 
 if __name__=='__main__': unittest.main()

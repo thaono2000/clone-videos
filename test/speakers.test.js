@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, chooseAlignedSpeakerCue, confidentProfileMatch, cosineSimilarity, mapCuesToSpeakers, rankProfileMatches, referenceQuality, referenceTranscriptIssues, segmentCacheKey, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from '../src/speakers.js';
+import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, chooseAlignedSpeakerCue, confidentProfileMatch, cosineSimilarity, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceQuality, referenceTranscriptIssues, segmentCacheKey, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from '../src/speakers.js';
 
 test('assigns only a single dominant speaker and marks overlapping speech for review', () => {
   const cues = [{ start: 0, end: 2, text: 'A' }, { start: 2, end: 4, text: 'B' }, { start: 4, end: 6, text: 'C' }];
@@ -223,4 +223,59 @@ test('same speaker alignment retains corrected timestamps and conflicting eviden
 
 test('empty confidence environment variables retain safe defaults', () => {
   assert.deepEqual(speakerConfidenceThresholds({ STUDIO_SPEAKER_HIGH_THRESHOLD: '', STUDIO_SPEAKER_MEDIUM_THRESHOLD: ' ' }), speakerConfidenceThresholds({}));
+});
+
+test('hybrid evidence uses source and vocals VAD, transcript, and both embeddings without auto-confirming', () => {
+  assert.equal(transcriptSimilarity('你好，世界！', '你好世界'), 1);
+  const cue = { sourceText: '这是一个完整的测试句子', speakerId: null, overlap: false, speakerConfidenceStatus: 'LOW_CONFIDENCE' };
+  const matches = [{ profileId: 'SPEAKER_00', score: 0.81 }, { profileId: 'SPEAKER_01', score: 0.55 }];
+  const result = addHybridSpeakerEvidence(cue, {
+    sourceTranscript: '这是一个完整的测试句子', vocalsTranscript: '这是一个完整的测试句子',
+    sourceMatches: matches, vocalsMatches: matches,
+    vadCoverage: { source: { speechCoverage: 0.72 }, vocals: { speechCoverage: 0.68 } },
+  });
+  assert.equal(result.suggestedSpeakerId, 'SPEAKER_00');
+  assert.equal(result.speakerConfidenceStatus, 'LOW_CONFIDENCE');
+  assert.equal(result.hybridEvidence.decision, 'corroborated_suggestion');
+  assert.equal(result.hybridEvidence.autoConfirmed, false);
+});
+
+test('hybrid evidence leaves missing VAD or conflicting embeddings in review', () => {
+  const cue = { sourceText: '这是一个完整的测试句子', speakerId: 'SPEAKER_00', overlap: false, speakerConfidenceStatus: 'MEDIUM_CONFIDENCE' };
+  const same = [{ profileId: 'SPEAKER_00', score: 0.82 }, { profileId: 'SPEAKER_01', score: 0.52 }];
+  const noVad = addHybridSpeakerEvidence(cue, {
+    sourceTranscript: cue.sourceText, vocalsTranscript: cue.sourceText,
+    sourceMatches: same, vocalsMatches: same, vadCoverage: { vocals: { speechCoverage: 0.02 } },
+  });
+  assert.equal(noVad.speakerConfidenceStatus, 'MEDIUM_CONFIDENCE');
+  assert.equal(noVad.hybridEvidence.vadSupportsSpeech, false);
+  assert.equal(noVad.hybridEvidence.decision, 'insufficient');
+  const conflict = addHybridSpeakerEvidence(cue, {
+    sourceTranscript: cue.sourceText, vocalsTranscript: cue.sourceText,
+    sourceMatches: same,
+    vocalsMatches: [{ profileId: 'SPEAKER_01', score: 0.84 }, { profileId: 'SPEAKER_00', score: 0.5 }],
+    vadCoverage: { vocals: { speechCoverage: 0.8 } },
+  });
+  assert.equal(conflict.speakerId, null);
+  assert.equal(conflict.speakerConfidenceStatus, 'LOW_CONFIDENCE');
+  assert.equal(conflict.speakerConfidenceReason, 'hybrid_evidence_conflict');
+});
+
+test('VAD overlap coverage merges duplicate turns for one speaker', () => {
+  assert.deepEqual(temporalSpeakerCoverage({ start: 0, end: 2 }, [
+    { start: 0, end: 1, speaker_id: 'A' }, { start: 0.5, end: 1.5, speaker_id: 'A' },
+  ]), { A: 0.75 });
+});
+
+test('series centroid needs multiple quality approved profiles and returns only a review suggestion', () => {
+  const suggestions = rankSeriesProfileCentroids([1, 0], [
+    { id: 'p1', character_name: '阿梅', quality: 92, embedding: [1, 0] },
+    { id: 'p2', character_name: '阿梅', quality: 87, embedding: [0.9, 0.1] },
+    { id: 'p3', character_name: '阿梅', quality: 30, embedding: [1, 0] },
+    { id: 'p4', character_name: '', quality: 96, embedding: [1, 0] },
+  ]);
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].sampleCount, 2);
+  assert.equal(suggestions[0].characterName, '阿梅');
+  assert.equal(suggestions[0].profileId, 'p1');
 });

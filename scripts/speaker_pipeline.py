@@ -166,6 +166,43 @@ def extract_embedding_audio(audio_path, destination, spans):
     return sum(span['end'] - span['start'] for span in spans)
 
 
+def quantile(values, fraction):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round((len(ordered) - 1) * fraction)))]
+
+
+def detect_vad_segments(audio_path, segments, frame_ms=30):
+    """Return lightweight frame-energy VAD coverage as supplemental evidence."""
+    with wave.open(str(audio_path), 'rb') as audio:
+        if audio.getsampwidth() != 2 or audio.getnchannels() not in (1, 2):
+            raise RuntimeError('VAD audio must be 16-bit mono or stereo PCM.')
+        rate, channels, total_frames = audio.getframerate(), audio.getnchannels(), audio.getnframes()
+        frame = max(1, round(rate * frame_ms / 1000))
+        output = []
+        for item in segments:
+            start, end = float(item['start']), float(item['end'])
+            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                raise ValueError('Invalid VAD segment timestamp.')
+            first_sample = min(total_frames, max(0, math.floor(start * rate)))
+            last_sample = min(total_frames, max(first_sample, math.ceil(end * rate)))
+            audio.setpos(first_sample)
+            raw = array.array('h', audio.readframes(last_sample - first_sample))
+            if sys.byteorder != 'little':
+                raw.byteswap()
+            mono = [sum(raw[index:index + channels]) / (32768 * channels) for index in range(0, len(raw), channels)]
+            levels = []
+            for offset in range(0, len(mono), frame):
+                span = mono[offset:offset + frame]
+                levels.append(math.sqrt(sum(value * value for value in span) / max(1, len(span))))
+            q10, q50, q75 = quantile(levels, 0.10), quantile(levels, 0.50), quantile(levels, 0.75)
+            threshold = max(0.002, q75 * (0.22 if q10 < q75 * 0.35 else 0.72), min(q50 * 1.8, q75 * 0.55))
+            active = sum(level >= threshold for level in levels)
+            output.append({'speechCoverage': round(active / max(1, len(levels)), 3), 'thresholdRms': round(threshold, 5), 'frameCount': len(levels)})
+    return output
+
+
 def select_reference(references, work_dir, index):
     ranked = sorted(references, key=lambda item: (not item.get('issues'), item['score']), reverse=True)
     kept = ranked[:5]
@@ -436,6 +473,14 @@ def main():
         vectors = embed_audio_spans(audio_path, request.get('segments', []))
         temporary = output_path.with_name(output_path.name + '.tmp')
         temporary.write_text(json.dumps({'embeddings': vectors}), encoding='utf-8')
+        temporary.replace(output_path)
+        return
+    if len(sys.argv) == 5 and sys.argv[1] == 'vad-segments':
+        audio_path, input_path, output_path = map(Path, sys.argv[2:])
+        request = json.loads(input_path.read_text(encoding='utf-8'))
+        result = {'segments': detect_vad_segments(audio_path, request.get('segments', []))}
+        temporary = output_path.with_name(output_path.name + '.tmp')
+        temporary.write_text(json.dumps(result), encoding='utf-8')
         temporary.replace(output_path)
         return
     if len(sys.argv) == 4:

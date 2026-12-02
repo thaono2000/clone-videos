@@ -1,8 +1,8 @@
 # M3 benchmark status
 
-## Current measured results
+## Baseline measurements before hybrid integration
 
-Measured 2026-12-01 on a MacBook Pro with Apple M3 Pro, 14 CPU cores and 18 GB unified memory. After the user confirmed rights and consent, VoxCPM2 generated three Vietnamese candidate previews for `SPEAKER_00` in one worker/model load; reference audio and transcript audits passed for all three. MLX Whisper checked Vietnamese intelligibility and SpeechBrain ECAPA compared each preview. The best balanced diagnostic candidate scored 0.268 cosine, below the earlier 0.289 preview, so voice likeness is still unconfirmed and requires listening. The full episode remains in review with 61 medium-confidence and 27 low-confidence cues; no complete multi-speaker dubbed video has been exported.
+These are historical measurements from 2026-12-01 and earlier runs on a MacBook Pro with Apple M3 Pro, 14 CPU cores and 18 GB unified memory. The more recent integrated hybrid alignment and production-worker results are recorded near the end of this document. The earlier three-candidate `SPEAKER_00` run scored at most 0.268 ECAPA cosine and did not establish voice likeness; listening was still required. No full multi-speaker dubbed episode has been exported.
 
 | Stage | Device path | Wall time | CPU | Peak RAM | GPU utilization | Result |
 |---|---|---:|---:|---:|---:|---|
@@ -37,9 +37,9 @@ On 2026-12-02, the read-only diagnostic for job `bddd3b11-20e4-49b2-8360-545f118
 
 The separate speaker-first experiment took 43.2 seconds and produced 116 windows, 114 ASR segments, and 26 windows without recognized words. It found 55 of the 137 existing cues with less than 50% temporal overlap against experimental segments. These outputs remain unconfirmed, were not integrated with translation/export, and do not establish that dialogue was complete or mapped correctly. The original checkpoint and subtitles were left unchanged.
 
-## Current consented episode clone checks
+## Prior subtitle-first episode analysis (before hybrid integration)
 
-`episode-01.mp4` is 435.33 seconds. A fresh automatic-dub analysis job completed on 2026-12-02 in 150.32 seconds, from job creation through `needs_review`. The original SRT, translated SRT and source video were unchanged; the new aligned subtitle was stored in the job work directory. The translated SRT has 137 chronological cues. Pyannote Community-1 exclusive diarization was verified on the full audio and returned 3 speakers and 138 turns. MLX Whisper returned 548 word timestamps: 78 cues were aligned directly to words, 15 received neighboring-anchor timing refinement, and 44 retain their prior timing because no safe word match was available. Alignment marks 49 cues HIGH_CONFIDENCE, 61 MEDIUM_CONFIDENCE and 27 LOW_CONFIDENCE. These are engine confidence categories, not measured accuracy against human-labelled ground truth. The 27 LOW cues break down into 16 with no diarized speech, 9 with low temporal coverage, 1 possible speaker change/ambiguity, and 1 conflict between the original and word-aligned speaker evidence; the 61 MEDIUM cues include 49 proposed-speaker confirmations, 6 nearest-turn suggestions, 5 same-speaker bracket matches, and 1 temporal-plus-embedding agreement. They remain review work. The checkpoint exposes five reference candidates per speaker (15 total), with audio/VAD, transcript, overlap, clipping, noise and speech-rate checks. Best sample scores were 86/100 for `SPEAKER_00`, 88/100 for `SPEAKER_01` and 96/100 for `SPEAKER_02`. The fresh run produced the same 49/61/27 HIGH/MEDIUM/LOW distribution as the prior checkpoint (zero change in each category); a new job did not improve the confidence totals. The run stopped at speaker review: no clone preview or full episode export was generated, and the quality of the newly selected voice samples still needs human listening.
+This section preserves the subtitle-first baseline from before hybrid evidence was integrated. Its 49/61/27 HIGH/MEDIUM/LOW distribution and old sample scores are historical and are superseded by the fresh hybrid run below. The source SRT, translated SRT and video were unchanged during that baseline run; its aligned subtitle was stored in that job's work directory. Those confidence labels were not measured against human-labelled ground truth, and the run did not produce a full episode export.
 
 The candidate transcript pass found and fixed a key collision: every speaker's first sample was labeled `c00`, and the old result map keyed only on that ID, so the last speaker's Whisper transcript could be applied to all samples. Transcript keys now include speaker ID and candidate ID. A fresh local Whisper run returned distinct transcripts for the three samples, and the active review checkpoint now uses five independently transcribed candidates for each speaker.
 
@@ -95,3 +95,37 @@ system_profiler SPHardwareDataType SPDisplaysDataType
 ```
 
 Do not label setup, import checks, or mocked tests as inference benchmarks. Update the table with measured values only after real sample processing.
+
+## Production worker: mixed 4-bit/8-bit reference-conditioned run
+
+On 2026-12-02, the production `create_dub_audio.py` worker generated four Vietnamese cues from one consented `SPEAKER_00` profile: two on VoxCPM2 4-bit and two on 8-bit, in one process with sequential model loading. Both paths passed the runtime audit that the approved reference audio and exact transcript were supplied to VoxCPM2. The first run exposed an FFmpeg cache-temp filename without a `.wav` suffix; that production path has been fixed and the rerun produced all four cues.
+
+| Production worker measurement | 4-bit | 8-bit |
+|---|---:|---:|
+| Generated cues | 2 | 2 |
+| Model load | 2.25 s | 1.36 s |
+| Generation time | 10.36 s | 13.40 s |
+| MLX Metal peak allocation | 5.30 GiB | 6.22 GiB |
+| ECAPA cosine mean to the reference | 0.669 | 0.624 |
+| Whisper Vietnamese text match | 2/2 | 2/2 |
+
+The combined worker took 27.97 s, used 3.47 GiB peak Python RSS and reported 6.22 GiB peak MLX Metal allocation. This is four short generations, not a human listening score or a naturalness/identity benchmark. The single run is not enough to call 4-bit universally better; it supports keeping 4-bit as the default while requiring review before selecting Quality/8-bit. These measurements do not report whole-system memory pressure or GPU utilization. The temporary audio and manifests remain outside the repository.
+
+The production path now applies selectable Fast (4-bit), Quality (8-bit) and Adaptive (4-bit by default) modes. Cache identity includes model, reference audio hash, reference transcript and generation parameters. Models are grouped and run one at a time. When the local-series library has at least two approved, quality-scored profiles with the same user-entered character name, their ECAPA centroid is shown as an unconfirmed review suggestion. No speaker mapping is automatically accepted by the centroid.
+
+## Fresh hybrid alignment and production mux check
+
+On 2026-12-02, the integrated production analysis ran against a fresh episode job after the hybrid changes. It reused the episode's existing source and translated SRT files as inputs and wrote the aligned copy only inside the new job checkpoint. The 137-cue timeline classified 49 HIGH, 62 MEDIUM and 26 LOW. Hybrid Whisper re-transcribed all 25 cues originally marked `no_diarized_speech` (16) or `low_temporal_coverage` (9) on both original audio and Demucs vocals (50 track runs). One targeted cue produced a safe word-level alignment. VAD ran on 86 review cues; 51 cues had enough duration for source/vocals ECAPA, including 41 of the 62 MEDIUM suggestions. The other 21 MEDIUM cues were too short for useful ECAPA segments. No hybrid cue was auto-confirmed, no HIGH threshold was reduced, and MEDIUM/LOW cues still require listening and confirmation. The one-cue difference from the earlier 49/61/27 tally is a confidence category change, not an accuracy claim. No manually labeled ground truth was available, so alignment accuracy has not been measured.
+
+The production audio worker then generated four longer Vietnamese sentences using the same licensed `SPEAKER_00` reference, with two segments per model. Whisper matched all four targets; ECAPA cosine was 0.690 and 0.647 for 4-bit and 0.591 and 0.656 for 8-bit. A 36-second preview was mixed with the actual Demucs background from the episode. FFprobe found H.264 video and AAC audio at 36.04 seconds, and FFmpeg decoded the entire file without errors. This preview uses one profile repeatedly and is a mux/inference check, not a full episode or multi-character listening acceptance. It remains in `/tmp`; neither it nor its audio/reference data is part of this repository.
+
+## Regression after production integration
+
+- `npm test`: 71 tests, 64 passed, 7 Chromium tests skipped by default, no failures.
+- `npm run test:python`: 23 passed.
+- `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 7 passed.
+- `npm run test:ai-local`: local Qwen3, Demucs MPS, Whisper, ECAPA and FFmpeg checks passed.
+- `npm run check:ai`: default engines and optional VoxCPM2 8-bit all report installed, downloaded, runtime-ready and inference-verified.
+- Direct production-worker A/B: 4-bit and 8-bit both generated reference-conditioned output; actual results and limits are above.
+
+A complete episode was intentionally not exported: 62 MEDIUM and 26 LOW cues remain unconfirmed, and no one has listened to score the generated clone samples. The service's review gate prevents those cues from being silently accepted.

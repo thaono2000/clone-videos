@@ -53,6 +53,7 @@ export async function inspectAI({ pythonPath, dubbingPythonPath, speakerPythonPa
   const hfTokenConfigured = Boolean(process.env.HF_TOKEN || process.env.HUGGING_FACE_HUB_TOKEN) || pyCheck(speakerPythonPath, "from huggingface_hub import get_token; assert get_token()").ok;
   const ttsInstalled = pyCheck(voicePythonPath, "import importlib.util; assert importlib.util.find_spec('mlx_audio')").ok;
   const ttsModel = modelCached('mlx-community/VoxCPM2-4bit');
+  const ttsEightBitModel = modelCached('mlx-community/VoxCPM2-8bit');
   const ttsRuntime = ttsInstalled && pyCheck(voicePythonPath, "import mlx.core as mx; from mlx_audio.tts.utils import load_model; assert mx.default_device().type == mx.DeviceType.gpu").ok;
   const ff = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0;
   const fp = spawnSync('ffprobe', ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0;
@@ -72,6 +73,7 @@ export async function inspectAI({ pythonPath, dubbingPythonPath, speakerPythonPa
     pyannote: status(speakerInstalled, pyannoteModel, speakerRuntime, done('pyannote'), !speakerInstalled ? 'Cài Pyannote/SpeechBrain bằng npm run setup:speakers.' : !pyannoteModel ? 'Community-1 chưa tải; chấp nhận điều khoản model và đăng nhập Hugging Face.' : !speakerRuntime ? 'Không khởi tạo được Pyannote runtime.' : 'Community-1 đã có cache local.'),
     speechbrain: status(speakerInstalled, ecapaModel, speakerRuntime, done('speechbrain'), !speakerInstalled ? 'Cài Pyannote/SpeechBrain bằng npm run setup:speakers.' : !ecapaModel ? 'ECAPA-TDNN tải ở lần phân tích đầu tiên.' : !speakerRuntime ? 'Không khởi tạo được SpeechBrain runtime.' : 'ECAPA-TDNN đã có cache local.'),
     voxcpm2: status(ttsInstalled, ttsModel, ttsRuntime, done('voxcpm2'), !ttsInstalled ? 'Cài MLX-Audio bằng npm run setup:voxcpm.' : !ttsRuntime ? 'VoxCPM2 chưa khởi tạo được MLX GPU runtime.' : !ttsModel ? 'Model VoxCPM2 tải ở lần tổng hợp đầu tiên.' : done('voxcpm2') ? 'VoxCPM2 đã tạo giọng theo audio tham chiếu thành công.' : 'Model và MLX đã sẵn; chưa xác minh clone giọng theo audio tham chiếu.'),
+    voxcpm2EightBit: status(ttsInstalled, ttsEightBitModel, ttsRuntime, done('voxcpm2-8bit'), !ttsInstalled ? 'Cài MLX-Audio bằng npm run setup:voxcpm.' : !ttsRuntime ? 'VoxCPM2 chưa khởi tạo được MLX GPU runtime.' : !ttsEightBitModel ? 'Model 8-bit chưa tải; Fast Mode 4-bit vẫn dùng độc lập.' : done('voxcpm2-8bit') ? 'VoxCPM2 8-bit đã tạo giọng theo audio tham chiếu thành công.' : 'Model 8-bit đã có cache; chưa xác minh inference clone riêng.'),
     ffmpeg,
   };
   return { engines: checks, models, python: asrInstalled, ollama, demucs: demucsInstalled, say: existsSync('/usr/bin/say'), voxcpm: ttsInstalled, speaker: speakerInstalled, hfTokenConfigured };

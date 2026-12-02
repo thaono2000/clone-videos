@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const engines = new Set(['mlx-whisper', 'ollama', 'demucs', 'pyannote', 'speechbrain', 'voxcpm2', 'ffmpeg']);
+const engines = new Set(['mlx-whisper', 'ollama', 'demucs', 'pyannote', 'speechbrain', 'voxcpm2', 'voxcpm2-8bit', 'ffmpeg']);
 
 // Used by the explicit local smoke-test commands after they validate real output.
 export function recordInferenceVerification(root, engine, details) {

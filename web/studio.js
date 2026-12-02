@@ -1,5 +1,6 @@
 // Shares the local authenticated API and DOM helpers in app.js.
 let studioState = null, editorId = null, studioBusy = false, libraryKey = '', speakerReview = null;
+const selectedBatchMedia = new Set();
 const studioNotice = (text, error = false) => {
   $('studioNotice').textContent = text;
   $('studioNotice').classList.toggle('error', error);
@@ -14,6 +15,7 @@ const studioOpts = () => ({
   batchSize: Number($('aiBatch').value),
   mode: $('aiMode').value,
   tts: $('aiTts').value,
+  ttsMode: $('aiTtsMode').value,
   voiceSample: $('aiVoiceSample').value.trim(),
   voiceText: $('aiVoiceText').value.trim(),
 });
@@ -21,17 +23,32 @@ const asset = (id, variant = 'video', download = false) => '/api/studio/asset?' 
 const subtitleUrl = (id, variant, vtt = false) => '/api/studio/subtitle?' + new URLSearchParams({ id, variant, ...(vtt ? { vtt: '1' } : {}) });
 function btn(text, fn) { const button = elem('button', text, 'secondary mini'); button.addEventListener('click', fn); return button; }
 function link(text, url, name) { const a = elem('a', text, 'secondary mini'); a.href = url; a.download = name; return a; }
+function newBatchId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return [...bytes].map((value, index) => `${[4, 6, 8, 10].includes(index) ? '-' : ''}${value.toString(16).padStart(2, '0')}`).join('');
+}
 function filtered() { const q = $('librarySearch').value.toLowerCase(); return (studioState?.library || []).filter(f => f.id.toLowerCase().includes(q)); }
+function selectedBatchFiles() { return filtered().filter(file => selectedBatchMedia.has(file.id)); }
+function updateBatchSelectionSummary() {
+  const count = selectedBatchFiles().length;
+  $('batchSelectionSummary').textContent = count ? `${count} video trong bộ lọc được chọn cho batch.` : 'Chọn nhiều video, hoặc lọc thư mục series rồi chạy batch cho các video đang hiển thị.';
+}
 
 function renderLibrary(force = false) {
   const items = filtered(), key = JSON.stringify(items);
   if (key === libraryKey && !force) return;
   libraryKey = key;
   const list = $('library'); list.replaceChildren();
+  updateBatchSelectionSummary();
   $('libraryCount').textContent = `${items.length}/${studioState?.library.length || 0} video · ${studioState?.root || ''}`;
   if (!items.length) list.append(elem('div', 'Chưa có video phù hợp.', 'empty'));
   for (const file of items) {
     const card = elem('article', undefined, 'media-card');
+    const selection = document.createElement('input'); selection.type = 'checkbox'; selection.className = 'batch-select'; selection.checked = selectedBatchMedia.has(file.id);
+    selection.addEventListener('change', () => { if (selection.checked) selectedBatchMedia.add(file.id); else selectedBatchMedia.delete(file.id); updateBatchSelectionSummary(); });
+    const selectionLabel = elem('label', undefined, 'quality-confirm'); selectionLabel.append(selection, document.createTextNode(' Chọn video vào batch')); card.append(selectionLabel);
     card.append(elem('div', file.name, 'media-name'), elem('p', `${file.folder || 'Thư mục gốc'} · ${(file.size / 1048576).toFixed(1)} MB`, 'muted'));
     card.append(elem('p', `${file.original ? '✓ SRT gốc' : '○ SRT gốc'} · ${file.translated ? '✓ Đã dịch' : '○ Chưa dịch'} · ${file.dub ? '✓ Đã lồng tiếng' : '○ Chưa lồng tiếng'}`, 'muted'));
     const buttons = elem('div', undefined, 'media-buttons');
@@ -51,6 +68,17 @@ function renderLibrary(force = false) {
 
 function renderStudio(state) {
   studioState = state; renderLibrary();
+  const pauseButton = $('studioQueuePause');
+  pauseButton.textContent = state.queuePaused ? 'Tiếp tục hàng đợi AI' : 'Tạm dừng sau tác vụ đang chạy';
+  pauseButton.disabled = !state.queuePaused && !state.active && !(state.jobs || []).some(job => job.status === 'queued');
+  const batches = $('studioBatchProgress'); batches.replaceChildren();
+  for (const batch of state.batches || []) {
+    const ready = batch.done + batch.needsReview;
+    const summary = elem('p', `Batch ${batch.id.slice(0, 8)} · ${ready}/${batch.total} tập đã phân tích xong · ${batch.needsReview} chờ duyệt · ${batch.done} xuất xong · ${batch.running} đang chạy · ${batch.queued} chờ · ${batch.failed} lỗi · ${batch.canceled} đã hủy`, 'muted');
+    batches.append(summary);
+    for (const failure of batch.failures || []) batches.append(elem('p', `${failure.media}: ${failure.reason}`, 'notice error'));
+  }
+  if (!(state.batches || []).length) batches.append(elem('p', 'Batch chọn từ các video đang hiển thị trong thư viện; dùng ô tìm kiếm để lọc một thư mục series.', 'muted'));
   const body = $('studioJobs'); body.replaceChildren();
   if (!state.jobs.length) empty(body, 5, 'Chưa có tác vụ AI.');
   for (const job of state.jobs) {
@@ -102,7 +130,7 @@ function engineWord(state) {
 
 function renderEngineHealth(health) {
   const panel = $('engineHealth'); panel.replaceChildren();
-  const labels = { mlxWhisper: 'MLX Whisper', ollama: 'Ollama / Qwen3 8B', demucs: 'Demucs', pyannote: 'Pyannote Community-1', speechbrain: 'SpeechBrain ECAPA', voxcpm2: 'VoxCPM2 MLX', ffmpeg: 'FFmpeg / FFprobe' };
+  const labels = { mlxWhisper: 'MLX Whisper', ollama: 'Ollama / Qwen3 8B', demucs: 'Demucs', pyannote: 'Pyannote Community-1', speechbrain: 'SpeechBrain ECAPA', voxcpm2: 'VoxCPM2 MLX 4-bit', voxcpm2EightBit: 'VoxCPM2 MLX 8-bit (tùy chọn)', ffmpeg: 'FFmpeg / FFprobe' };
   for (const [key, state] of Object.entries(health.engines || {})) {
     const row = elem('div', undefined, 'engine-status');
     row.append(elem('strong', labels[key] || key), elem('span', engineWord(state), state.ready ? 'engine-ready' : 'muted'), elem('small', state.details || ''));
@@ -115,7 +143,8 @@ async function checkAI() {
   try {
     const health = await api('studio/health');
     renderEngineHealth(health);
-    $('aiHealth').textContent = Object.values(health.engines || {}).every(engine => engine.ready) ? 'Các engine đã được inference kiểm chứng.' : 'Trạng thái từng engine ở bên dưới; READY chỉ sau inference thành công.';
+    const required = ['mlxWhisper', 'ollama', 'demucs', 'pyannote', 'speechbrain', 'voxcpm2', 'ffmpeg'];
+    $('aiHealth').textContent = required.every(key => health.engines?.[key]?.ready) ? 'Các engine mặc định đã được inference kiểm chứng.' : 'Trạng thái từng engine ở bên dưới; READY chỉ sau inference thành công.';
     const dataList = $('aiModels'); dataList.replaceChildren();
     for (const name of health.models || []) { const option = elem('option'); option.value = name; dataList.append(option); }
   } catch (error) { studioNotice(error.message, true); }
@@ -152,7 +181,12 @@ function renderSpeakerCards(review) {
   const box = $('speakerCards'); box.replaceChildren();
   for (const speaker of review.speakers) {
     const card = elem('article', undefined, 'speaker-card');
+    card.dataset.speakerId = speaker.speakerId;
     card.append(elem('h3', `${speaker.speakerId} · ${speaker.turnCount} lượt nói`));
+    const modelLabel = elem('label', 'Model clone cho speaker này');
+    const modelSelect = elem('select'); modelSelect.dataset.speakerModel = 'true';
+    modelSelect.append(new Option('Theo chế độ chung', 'auto'), new Option('VoxCPM2 4-bit', '4bit'), new Option('VoxCPM2 8-bit', '8bit'));
+    modelSelect.value = speaker.model || 'auto'; modelLabel.append(modelSelect); card.append(modelLabel);
     const candidates = speaker.candidates?.length ? speaker.candidates : (speaker.reference ? [speaker.reference] : []);
     const issueLabels = { too_little_speech: 'ít lời nói', transcript_too_short: 'transcript mẫu quá ngắn', transcript_language_mismatch: 'sai ngôn ngữ nhận diện', transcript_duration_mismatch: 'độ dài transcript không khớp audio', transcript_rate_mismatch: 'tốc độ transcript bất thường', clipping: 'âm thanh bị méo', overlap: 'lời nói chồng nhau', too_quiet: 'âm lượng thấp', too_noisy: 'nhiễu nền cao', duration: 'độ dài không phù hợp' };
     const candidateRadios = [];
@@ -224,6 +258,10 @@ function renderSpeakerCards(review) {
       const option = new Option(`${profile.character_name || profile.origin_speaker_id}${Number.isFinite(similarity) ? ` · ECAPA ${similarity.toFixed(3)}` : ''}`, profile.id);
       matches.append(option);
     }
+    const centroid = speaker.seriesMatchSuggestions?.[0];
+    if (speaker.assignment?.status === 'needs_review' && speaker.assignment.profile_id) matches.value = speaker.assignment.profile_id;
+    else if (centroid?.profileId) matches.value = centroid.profileId;
+    if (centroid) card.append(elem('p', `Đối chiếu series: ${centroid.sampleCount} mẫu đã duyệt tên “${centroid.characterName}” · ECAPA centroid ${centroid.score.toFixed(3)}. Gợi ý này chưa xác nhận speaker và không tự dùng để clone.`, 'muted'));
     const match = btn('Ghép profile', async () => {
       if (!matches.value) return studioNotice('Chọn voice profile trước.', true);
       await studioAction('speakers/review', { authorized: $('aiAuthorized').checked, voiceAuthorized: $('aiVoiceAuthorized').checked, jobId: review.job.id, speakerId: speaker.speakerId, action: 'match', profileId: matches.value });
@@ -272,7 +310,9 @@ function renderTimeline(review) {
       : confidenceStatus === 'MEDIUM_CONFIDENCE' ? 'MEDIUM_CONFIDENCE · cần xác nhận'
         : 'LOW_CONFIDENCE · cần review';
     const reasonLabels = { overlapping_speech: 'có lời chồng', temporal_embedding_conflict: 'thời gian và embedding lệch nhau', no_diarized_speech: 'Pyannote không tìm thấy lượt nói', low_temporal_coverage: 'độ phủ thời gian thấp', speaker_change_or_ambiguous: 'có thể đổi speaker trong câu', nearest_speech_turn: 'speaker ở lượt nói gần nhất', same_speaker_brackets_caption: 'cùng speaker ở trước và sau', embedding_suggestion_requires_confirmation: 'embedding chỉ là gợi ý', split_at_word_level_speaker_change_requires_review: 'tự tách tại ranh giới từ; cần xác nhận bản dịch' };
-    const flags = [statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
+    const hybrid = cue.hybridEvidence;
+    const hybridLabel = hybrid ? `Hybrid · transcript nguồn ${Math.round((hybrid.sourceTranscriptSimilarity || 0) * 100)}% / vocals ${Math.round((hybrid.vocalsTranscriptSimilarity || 0) * 100)}% · ECAPA nguồn ${hybrid.sourceEmbedding ? `${hybrid.sourceEmbedding.speakerId} ${hybrid.sourceEmbedding.score.toFixed(3)}` : '—'} / vocals ${hybrid.vocalsEmbedding ? `${hybrid.vocalsEmbedding.speakerId} ${hybrid.vocalsEmbedding.score.toFixed(3)}` : '—'} · ${hybrid.decision}${hybrid.conflict ? ' (mâu thuẫn, cần review)' : ''}` : '';
+    const flags = [statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, hybridLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
     const state = cell(row, flags.join(' · '));
     const approved = document.createElement('input'); approved.type = 'checkbox'; approved.dataset.field = 'speakerConfirmed'; approved.checked = cue.speakerConfirmed === true; approved.disabled = !select.value || confidenceStatus === 'HIGH_CONFIDENCE';
     const approveLabel = elem('label', undefined, 'quality-confirm'); approveLabel.append(approved, document.createTextNode(' Tôi đã nghe câu gốc và xác nhận speaker này.')); state.append(approveLabel);
@@ -325,13 +365,15 @@ async function openSpeakerReview(jobId) {
       benchmark.textContent = `Benchmark ${review.benchmark.engine}: voice ${review.benchmark.voiceStageElapsedSeconds}s · ghép video ${review.benchmark.renderElapsedSeconds}s · RAM đỉnh Python ${((voice.peak_rss_bytes || 0) / 1073741824).toFixed(2)} GB · MLX Metal đỉnh ${((voice.metal_peak_bytes || 0) / 1073741824).toFixed(2)} GB · ${review.benchmark.outputDurationSeconds}s. Đây là đo trong tiến trình AI và bước ghép; không phải phép đo công suất GPU.`;
     } else benchmark.hidden = true;
     const alignment = review.alignmentReport || {};
+    const hybrid = alignment.hybrid || {};
     const counts = review.cues.reduce((summary, cue) => { const status = cue.speakerConfidenceStatus || 'LOW_CONFIDENCE'; summary[status] = (summary[status] || 0) + 1; return summary; }, {});
     const alignmentCounts = review.cues.reduce((summary, cue) => {
       const key = cue.alignment?.level === 'word' ? 'word' : cue.alignment?.level === 'neighbor-offset' ? 'neighbor' : 'unaligned';
       summary[key]++;
       return summary;
     }, { word: 0, neighbor: 0, unaligned: 0 });
-    $('speakerAlignmentSummary').textContent = `Whisper ${alignment.wordTimestamps || 0} mốc từ · ${alignmentCounts.word} câu căn trực tiếp · ${alignmentCounts.neighbor} câu căn theo mốc lân cận · ${alignmentCounts.unaligned} câu giữ thời gian hiện có · Pyannote exclusive: ${alignment.exclusiveDiarization ? 'có' : 'không có'} · HIGH ${counts.HIGH_CONFIDENCE || 0} · MEDIUM ${counts.MEDIUM_CONFIDENCE || 0} · LOW ${counts.LOW_CONFIDENCE || 0} · ngưỡng HIGH ${Number(alignment.thresholds?.high ?? 0.82).toFixed(2)} / MEDIUM ${Number(alignment.thresholds?.medium ?? 0.35).toFixed(2)}`;
+    const ttsMode = { fast: 'Fast / 4-bit', quality: 'Quality / 8-bit', adaptive: 'Adaptive' }[review.job.ttsMode] || 'Fast / 4-bit';
+    $('speakerAlignmentSummary').textContent = `VoxCPM2 ${ttsMode} · Whisper ${alignment.wordTimestamps || 0} mốc từ · ${alignmentCounts.word} câu căn trực tiếp · ${alignmentCounts.neighbor} câu căn theo mốc lân cận · ${alignmentCounts.unaligned} câu giữ thời gian hiện có · Pyannote exclusive: ${alignment.exclusiveDiarization ? 'có' : 'không có'} · HIGH ${counts.HIGH_CONFIDENCE || 0} · MEDIUM ${counts.MEDIUM_CONFIDENCE || 0} · LOW ${counts.LOW_CONFIDENCE || 0} · hybrid chạy lại ${hybrid.targetedAsrCues || 0} câu / ${hybrid.targetedTrackRuns || 0} lượt track · căn từ ${hybrid.targetedWordAlignments || 0} · phân tích MEDIUM ${hybrid.mediumSuggestionsAnalyzed || 0} (${hybrid.mediumEmbeddingsEligible || 0} đủ thời lượng ECAPA) · VAD ${hybrid.vadAnalyzedCues || 0} câu · mâu thuẫn cần review ${hybrid.conflictsForReview || 0} · tự xác nhận từ hybrid ${hybrid.autoConfirmedByHybrid || 0} · ngưỡng HIGH ${Number(alignment.thresholds?.high ?? 0.82).toFixed(2)} / MEDIUM ${Number(alignment.thresholds?.medium ?? 0.35).toFixed(2)}`;
     renderProfiles(review); renderSpeakerCards(review); renderSpeakerTurns(review); renderTimeline(review);
     $('saveDubTimeline').hidden = review.job.status !== 'needs_review';
     $('continueAutoDub').hidden = review.job.status !== 'needs_review';
@@ -343,7 +385,7 @@ async function openSpeakerReview(jobId) {
 }
 
 async function saveDubTimeline() {
-  if (!speakerReview) return;
+  if (!speakerReview) return null;
   const cues = [...$('dubTimeline').rows].map(row => ({
     start: Number(row.querySelector('[data-field="start"]').value),
     end: Number(row.querySelector('[data-field="end"]').value),
@@ -352,8 +394,10 @@ async function saveDubTimeline() {
     text: row.querySelector('[data-field="text"]').value,
     sourceText: speakerReview.cues[Number(row.dataset.index)]?.sourceText || '',
   }));
-  const result = await studioAction('timeline/save', { authorized: $('aiAuthorized').checked, jobId: speakerReview.job.id, cues });
+  const speakerModels = Object.fromEntries([...$('speakerCards').children].map(card => [card.dataset.speakerId, card.querySelector('[data-speaker-model]')?.value || 'auto']));
+  const result = await studioAction('timeline/save', { authorized: $('aiAuthorized').checked, jobId: speakerReview.job.id, cues, speakerModels });
   if (result) { speakerReview = result; renderTimeline(result); studioNotice('Đã lưu speaker timeline và SRT tiếng Việt.'); }
+  return result;
 }
 
 async function openEditor(file) {
@@ -382,19 +426,19 @@ $('importForm').addEventListener('submit', async event => {
   event.preventDefault(); const result = await studioAction('import', { authorized: $('aiAuthorized').checked, path: $('importPath').value.trim() }); if (result) $('importPath').value = '';
 });
 $('pipelineAll').addEventListener('click', async () => {
-  const files = filtered(); if (!files.length || !$('aiAuthorized').checked) return studioNotice('Chọn video và xác nhận quyền xử lý.', true);
-  if (!confirm(`Xếp hàng phụ đề cho toàn bộ ${files.length} video đang hiển thị?`)) return;
+  const selected = selectedBatchFiles(), files = selected.length ? selected : filtered(); if (!files.length || !$('aiAuthorized').checked) return studioNotice('Chọn video và xác nhận quyền xử lý.', true);
+  if (!confirm(`Xếp hàng phụ đề cho ${selected.length ? 'các video đã chọn' : 'toàn bộ video đang hiển thị'} (${files.length})?`)) return;
   await enqueueBatch(files, 'pipeline');
 });
 $('autoDubAll').addEventListener('click', async () => {
-  const files = filtered(); if (!files.length || !$('aiAuthorized').checked) return studioNotice('Xác nhận quyền xử lý nội dung trước khi phân tích.', true);
-  if (!confirm(`Phân tích và trích mẫu giọng cho ${files.length} video? Mỗi video sẽ dừng để duyệt từng speaker và xác nhận quyền trước khi clone.`)) return;
+  const selected = selectedBatchFiles(), files = selected.length ? selected : filtered(); if (!files.length || !$('aiAuthorized').checked) return studioNotice('Xác nhận quyền xử lý nội dung trước khi phân tích.', true);
+  if (!confirm(`Phân tích và trích mẫu giọng cho ${selected.length ? 'các video đã chọn' : 'toàn bộ video đang hiển thị'} (${files.length})? Mỗi video sẽ dừng để duyệt từng speaker và xác nhận quyền trước khi clone.`)) return;
   await enqueueBatch(files, 'dub-auto');
 });
 async function enqueueBatch(files, kind) {
-  let success = 0, fail = 0; studioBusy = true;
-  for (const file of files) { try { await api('studio/enqueue', { ...studioOpts(), media: file.id, kind }); success++; } catch { fail++; } }
-  studioBusy = false; studioNotice(`Đã xếp hàng ${success}, bỏ qua/lỗi ${fail}.`, fail > 0); renderStudio(await api('studio/state'));
+  let success = 0, fail = 0; const batchId = newBatchId(); studioBusy = true;
+  for (const file of files) { try { await api('studio/enqueue', { ...studioOpts(), media: file.id, kind, batchId }); success++; } catch { fail++; } }
+  studioBusy = false; studioNotice(`Batch ${batchId.slice(0, 8)}: đã xếp hàng ${success}, bỏ qua/lỗi ${fail}.`, fail > 0); renderStudio(await api('studio/state'));
 }
 $('editorVariant').addEventListener('change', loadSrt); $('loadSubtitle').addEventListener('click', loadSrt);
 $('saveSubtitle').addEventListener('click', async () => {
@@ -405,9 +449,15 @@ $('saveSubtitle').addEventListener('click', async () => {
 });
 $('importSrt').addEventListener('change', async event => { const file = event.target.files[0]; if (file) { if (file.size > 2_000_000) return studioNotice('SRT quá lớn.', true); $('subtitleText').value = await file.text(); } event.target.value = ''; });
 $('refreshSpeakerReview').addEventListener('click', () => speakerReview && openSpeakerReview(speakerReview.job.id));
+$('studioQueuePause').addEventListener('click', async () => {
+  const result = await studioAction('queue/control', { paused: !studioState?.queuePaused });
+  if (result) renderStudio(await api('studio/state'));
+});
 $('saveDubTimeline').addEventListener('click', saveDubTimeline);
 $('continueAutoDub').addEventListener('click', async () => {
   if (!speakerReview) return;
+  const saved = await saveDubTimeline();
+  if (!saved) return;
   const result = await studioAction('dub/continue', { authorized: $('aiAuthorized').checked, voiceAuthorized: $('aiVoiceAuthorized').checked, jobId: speakerReview.job.id });
   if (result) { $('speakerReviewPanel').hidden = true; studioNotice('Đã đưa job vào hàng đợi tổng hợp.'); }
 });
