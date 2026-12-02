@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { createStudio } from '../src/studio-service.js';
+import { referenceCandidateTranscript, scoreReferenceTranscript } from '../src/auto-dub.js';
+
+const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(studio, id, statuses) {
+  for (let i = 0; i < 300; i++) {
+    const job = studio.snapshot().jobs.find(item => item.id === id);
+    if (statuses.includes(job?.status)) return job;
+    await tick(20);
+  }
+  throw Error(`Timed out waiting for ${statuses.join(', ')}`);
+}
+function video(root) {
+  const path = join(root, 'episode-01.mp4');
+  const result = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=10', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '2', '-c:v', 'libx264', '-c:a', 'aac', '-pix_fmt', 'yuv420p', path]);
+  assert.equal(result.status, 0, result.stderr?.toString());
+  return path;
+}
+
+test('reference transcript score catches language and audio-duration mismatch', () => {
+  const good = scoreReferenceTranscript({ speech_seconds: 8 }, { language: 'zh', speech_seconds: 7.8, transcript: '这是一个与实际音频长度相符的参考语音' }, 'zh');
+  const hallucinated = scoreReferenceTranscript({ speech_seconds: 5.4 }, { language: 'zh', speech_seconds: 9.1, transcript: '啊'.repeat(100) }, 'zh');
+  const wrongLanguage = scoreReferenceTranscript({ speech_seconds: 8 }, { language: 'en', speech_seconds: 4, transcript: 'This is a long enough voice sample transcript.' }, 'zh');
+  assert.ok(good.score >= 90, JSON.stringify(good));
+  assert.deepEqual(good.issues, []);
+  assert.ok(hallucinated.score < 50, JSON.stringify(hallucinated));
+  assert.ok(hallucinated.issues.includes('transcript_duration_mismatch'));
+  assert.ok(hallucinated.issues.includes('transcript_rate_mismatch'));
+  assert.ok(wrongLanguage.issues.includes('transcript_language_mismatch'));
+});
+
+test('reference transcript lookup keeps repeated candidate IDs scoped to each speaker', () => {
+  const transcripts = new Map([
+    ['SPEAKER_00:c00', { transcript: 'speaker zero' }],
+    ['SPEAKER_02:c00', { transcript: 'speaker two' }],
+  ]);
+  assert.equal(referenceCandidateTranscript(transcripts, 'SPEAKER_00', { candidate_id: 'c00' }).transcript, 'speaker zero');
+  assert.equal(referenceCandidateTranscript(transcripts, 'SPEAKER_02', { candidate_id: 'c00' }).transcript, 'speaker two');
+});
+
+test('SQLite migration adds dubbing checkpoints, speaker profiles and engine verification', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-migration-'));
+  const studio = createStudio(root);
+  await studio.close();
+  const db = new DatabaseSync(join(root, '.download-state/studio.sqlite'));
+  try {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+    for (const table of ['voice_profiles', 'studio_speaker_assignments', 'studio_engine_checks']) {
+      assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
+    }
+    const columns = db.prepare('PRAGMA table_info(studio_jobs)').all().map(row => row.name);
+    assert.ok(columns.includes('stage'));
+    assert.ok(columns.includes('checkpoint'));
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('automatic multi-speaker review, preview, generation, single-cue regeneration and consent revocation', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-auto-dub-'));
+  const input = video(root), originalBytes = readFileSync(input);
+  let generated = 0;
+  let batchPreviewCalls = 0;
+  let activeBatchPreviews = 0, peakBatchPreviews = 0;
+  const studio = createStudio(root, {
+    speakerReady: () => true,
+    voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => {
+      const folder = join(workDir, 'speaker-assets'); mkdirSync(folder, { recursive: true });
+      const sample = join(folder, 'speaker-00.wav'); writeFileSync(sample, 'licensed-test-fixture');
+      const alternative = join(folder, 'speaker-00-candidate-01.wav'); writeFileSync(alternative, 'alternative-licensed-test-fixture');
+      return {
+        workDir, duration: 2, sourceAudio: join(workDir, 'source.wav'), vocalsAudio: join(workDir, 'vocals.wav'), backgroundAudio: join(workDir, 'background.wav'),
+        verifiedEngines: ['pyannote', 'speechbrain', 'mlx-whisper', 'ollama', 'demucs'],
+        turns: [{ start: 0, end: 1.8, speaker_id: 'SPEAKER_00' }],
+        speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 1, embedding: [1, 0], reference: { candidate_id: 'c00', path: sample, transcript: '你好', language: 'zh', duration: 6, score: 94, issues: [], embedding: [1, 0] }, candidates: [
+          { candidate_id: 'c00', path: sample, transcript: '你好', language: 'zh', duration: 6, score: 94, issues: [], embedding: [1, 0] },
+          { candidate_id: 'c01', path: alternative, transcript: '你好，我是姐姐。', language: 'zh', duration: 7, score: 91, issues: [], embedding: [0.99, 0.01] },
+        ] }],
+        cues: [{ start: 0, end: 1.8, speakerId: 'SPEAKER_00', speakerIds: ['SPEAKER_00'], overlap: false, confidence: 0.9, sourceText: '你好', text: 'Xin chào' }],
+      };
+    },
+    previewAutomaticVoice: async (_profile, text, output) => writeFileSync(output, `preview:${text}`),
+    previewAutomaticVoiceCandidates: async (items, text) => {
+      batchPreviewCalls++;
+      activeBatchPreviews++; peakBatchPreviews = Math.max(peakBatchPreviews, activeBatchPreviews);
+      await tick(10);
+      for (const item of items) writeFileSync(item.output, `batch:${item.candidateId}:${text}`);
+      activeBatchPreviews--;
+      return {
+        results: [...items].reverse().map(item => ({ id: item.id, candidateId: item.candidateId, verification: { cosine_similarity: 0.7 }, recognizedText: text, intelligibilityPercent: 100, diagnosticScore: 90, referenceAudit: { reference_audio_passed_to_model: true, reference_text_passed_to_model: true } })),
+        metrics: { generation_calls: items.length, cache_hits: 0, elapsed_seconds: 1 },
+        rankingNote: 'Chỉ dùng làm gợi ý; cần nghe thử.',
+      };
+    },
+    generateAutomaticDub: async (_file, output, checkpoint) => {
+      generated++;
+      writeFileSync(output, `dub:${checkpoint.cues[0].text}`);
+    },
+  });
+  try {
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    const reviewJob = await waitFor(studio, id, ['needs_review']);
+    assert.equal(reviewJob.stage, 'needs_review');
+    const review = studio.getSpeakerReview(id);
+    assert.equal(review.speakers.length, 1);
+    assert.equal(review.speakers[0].candidates.length, 2);
+    assert.equal(review.speakers[0].candidates[1].candidateId, 'c01');
+    assert.match(review.speakers[0].candidates[1].sampleUrl, /candidate=c01/);
+    await assert.rejects(() => studio.previewSpeakerCandidate({ authorized: true, jobId: id, speakerId: 'SPEAKER_00', candidateId: 'c01' }), /quyền nhân bản/);
+    const candidatePreview = await studio.previewSpeakerCandidate({ authorized: true, voiceAuthorized: true, jobId: id, speakerId: 'SPEAKER_00', candidateId: 'c01' });
+    assert.match(candidatePreview.url, /speaker-preview/);
+    assert.ok(existsSync(studio.safeSpeakerPreview(id, 'SPEAKER_00', 'c01')));
+    await assert.rejects(() => studio.previewSpeakerCandidates({ authorized: true, jobId: id, speakerId: 'SPEAKER_00' }), /quyền nhân bản/);
+    const batchPreview = await studio.previewSpeakerCandidates({ authorized: true, voiceAuthorized: true, jobId: id, speakerId: 'SPEAKER_00' });
+    assert.equal(batchPreviewCalls, 1);
+    assert.equal(batchPreview.results.length, 2);
+    assert.match(batchPreview.results[0].url, /candidate=c01/);
+    assert.match(batchPreview.results[1].url, /candidate=c00/);
+    assert.ok(existsSync(studio.safeSpeakerPreview(id, 'SPEAKER_00', 'c00')));
+    await Promise.all([
+      studio.previewSpeakerCandidates({ authorized: true, voiceAuthorized: true, jobId: id, speakerId: 'SPEAKER_00' }),
+      studio.previewSpeakerCandidates({ authorized: true, voiceAuthorized: true, jobId: id, speakerId: 'SPEAKER_00' }),
+    ]);
+    assert.equal(batchPreviewCalls, 3);
+    assert.equal(peakBatchPreviews, 1);
+    const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues });
+    assert.match(savedTimeline.job.detail, /Đã xác nhận speaker cho 1 câu/);
+    await assert.rejects(() => studio.reviewSpeaker({ authorized: true, jobId: id, speakerId: 'SPEAKER_00', action: 'approve' }), /sự đồng ý/);
+    assert.throws(() => studio.continueDub({ authorized: true, jobId: id }), /nhân bản/);
+    await assert.rejects(() => studio.reviewSpeakersBulk({ authorized: true, jobId: id, items: [{ speakerId: 'SPEAKER_00', candidateId: 'c01' }] }), /sự đồng ý/);
+    const approved = await studio.reviewSpeakersBulk({ authorized: true, voiceAuthorized: true, jobId: id, items: [{ speakerId: 'SPEAKER_00', candidateId: 'c01', characterName: 'Nhân vật A' }] });
+    const profileId = approved.speakers[0].assignment.profile_id;
+    assert.equal(approved.profiles[0].character_name, 'Nhân vật A');
+    assert.equal(readFileSync(studio.safeProfileAudio(profileId), 'utf8'), 'alternative-licensed-test-fixture');
+    const preview = await studio.makeVoicePreview({ authorized: true, voiceAuthorized: true, media: 'episode-01.mp4', profileId });
+    assert.match(preview.url, /voice-preview/);
+    assert.equal(readFileSync(studio.safeVoicePreview(profileId), 'utf8'), 'preview:Xin chào. Đây là giọng thử tiếng Việt.');
+    studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id });
+    assert.equal((await waitFor(studio, id, ['done'])).status, 'done');
+    const output = input + '.studio-dub.mp4';
+    assert.equal(readFileSync(output, 'utf8'), 'dub:Xin chào');
+    assert.deepEqual(readFileSync(input), originalBytes);
+    studio.regenerateSegment({ authorized: true, voiceAuthorized: true, jobId: id, index: 0, start: 0, end: 1.8, speakerId: 'SPEAKER_00', text: 'Xin chào bạn' });
+    assert.equal((await waitFor(studio, id, ['done'])).status, 'done');
+    assert.equal(generated, 2);
+    assert.equal(readFileSync(output, 'utf8'), 'dub:Xin chào bạn');
+    const cache = join(root, '.download-state/dubbing/cache'); mkdirSync(cache, { recursive: true }); writeFileSync(join(cache, `${profileId}-old.wav`), 'cached');
+    assert.equal((await studio.revokeProfile({ authorized: true, media: 'episode-01.mp4', profileId })).ok, true);
+    assert.equal(studio.voiceLibrary('episode-01.mp4').length, 0);
+    assert.equal(existsSync(studio.safeCandidate(id, 'SPEAKER_00')), true);
+    assert.throws(() => studio.safeVoicePreview(profileId), /không còn được duyệt/);
+    assert.equal(existsSync(join(cache, `${profileId}-old.wav`)), false);
+    assert.deepEqual(readFileSync(input), originalBytes);
+  } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
+});

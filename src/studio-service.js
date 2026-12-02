@@ -1,0 +1,244 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync, readdirSync, statSync, lstatSync, existsSync, realpathSync } from 'node:fs';
+import { copyFile, readFile, unlink, mkdir } from 'node:fs/promises';
+import { resolve, relative, dirname, basename, extname, isAbsolute, sep } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { shortHash,safeName } from './core.js';
+import { transcribe, translate, exportVideo, dubVideo, atomicText, probe, pythonPath, dubbingPythonPath, voicePythonPath, speakerPythonPath } from './studio-engine.js';
+import { prepareAutomaticDub, generateAutomaticDub, previewAutomaticVoice, previewAutomaticVoiceCandidates } from './auto-dub.js';
+import { confidentProfileMatch, rankProfileMatches, speakerConfidenceThresholds } from './speakers.js';
+import { inspectAI } from './ai-health.js';
+import { parseSrt,toSrt,toVtt } from './subtitles.js';
+import { spawn, spawnSync } from 'node:child_process';
+const videoExt=new Set(['.mp4','.mkv','.mov','.webm','.m4v']),audioExt=new Set(['.wav','.aiff','.aif','.flac','.m4a','.mp3','.aac','.ogg']);const clean=e=>String(e?.message||e).replace(/https?:\/\/[^\s"'<>]+/g,'[URL]').slice(0,1200);
+const alignmentThresholds=speakerConfidenceThresholds();
+const cueConfidenceStatus=cue=>cue.speakerConfidenceStatus||(cue.overlap?'LOW_CONFIDENCE':(Number(cue.confidence)||0)>=alignmentThresholds.high?'HIGH_CONFIDENCE':(Number(cue.confidence)||0)>=alignmentThresholds.medium?'MEDIUM_CONFIDENCE':'LOW_CONFIDENCE');
+export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(root,'.download-state'),{recursive:true});const db=new DatabaseSync(resolve(root,'.download-state/studio.sqlite'));
+ db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS studio_jobs(id TEXT PRIMARY KEY, media TEXT NOT NULL, kind TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL, percent INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL);`);
+ const jobColumns=new Set(db.prepare('PRAGMA table_info(studio_jobs)').all().map(c=>c.name));
+ if(!jobColumns.has('stage'))db.exec("ALTER TABLE studio_jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'");
+ if(!jobColumns.has('checkpoint'))db.exec("ALTER TABLE studio_jobs ADD COLUMN checkpoint TEXT NOT NULL DEFAULT '{}'");
+ db.exec(`CREATE TABLE IF NOT EXISTS voice_profiles(id TEXT PRIMARY KEY, series_id TEXT NOT NULL, origin_speaker_id TEXT NOT NULL, character_name TEXT NOT NULL DEFAULT '', reference_audio TEXT NOT NULL, reference_text TEXT NOT NULL, embedding_json TEXT NOT NULL, quality INTEGER NOT NULL, consent_status TEXT NOT NULL CHECK(consent_status IN ('approved','revoked')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS voice_profiles_series ON voice_profiles(series_id,consent_status);
+ CREATE TABLE IF NOT EXISTS studio_speaker_assignments(media TEXT NOT NULL, speaker_id TEXT NOT NULL, series_id TEXT NOT NULL, profile_id TEXT, score REAL, status TEXT NOT NULL CHECK(status IN ('matched','needs_review','unmapped')), PRIMARY KEY(media,speaker_id));
+ CREATE TABLE IF NOT EXISTS studio_engine_checks(engine TEXT PRIMARY KEY, verified_at TEXT NOT NULL, details TEXT NOT NULL);
+ PRAGMA user_version=2;
+ UPDATE studio_jobs SET status='pending', detail='Khôi phục sau khi đóng ứng dụng; bấm Thử lại.' WHERE status IN ('queued','running');`);
+ let active=null,closing=false,voicePreviewTail=Promise.resolve(),voicePreviewPending=0;const engines={transcribe,translate,exportVideo,dubVideo,prepareAutomaticDub,generateAutomaticDub,previewAutomaticVoice,previewAutomaticVoiceCandidates,...deps};
+ const speakerReady=deps.speakerReady||(()=>existsSync(speakerPythonPath())),voiceReady=deps.voiceReady||(()=>existsSync(voicePythonPath()));
+ function mediaPath(rel){if(typeof rel!=='string'||!rel||isAbsolute(rel)||rel.split(/[\\/]/).some(p=>p.startsWith('.')))throw Error('Media không hợp lệ.');const file=resolve(root,rel),r=relative(root,file);if(r.startsWith('..'+sep)||r==='..'||isAbsolute(r)||!videoExt.has(extname(file).toLowerCase())||!existsSync(file)||!lstatSync(file).isFile()||realpathSync(file)!==resolve(realpathSync(root),r))throw Error('Không tìm thấy media trong thư viện.');return file;}
+ function subtitles(file){return {original:file+'.original.srt',translated:file+'.translated.srt'};}
+ function regular(file){return existsSync(file)&&lstatSync(file).isFile()&&!lstatSync(file).isSymbolicLink();}
+ function library(){const list=[];function walk(dir,depth){if(depth>5||list.length>=1500)return;for(const e of readdirSync(dir,{withFileTypes:true})){if(e.name.startsWith('.'))continue;const full=resolve(dir,e.name);if(e.isDirectory()){walk(full,depth+1);continue;}if(!e.isFile()||!videoExt.has(extname(e.name).toLowerCase())||/\.part\.mp4$/i.test(e.name)||/\.studio-(?:soft|burn|dub)\.mp4$/i.test(e.name))continue;const s=subtitles(full);list.push({id:relative(root,full),name:e.name,folder:relative(root,dir),size:statSync(full).size,original:regular(s.original),translated:regular(s.translated),soft:regular(full+'.studio-soft.mp4'),burn:regular(full+'.studio-burn.mp4'),dub:regular(full+'.studio-dub.mp4')});if(list.length>=1500)break;}}walk(root,0);return list.sort((a,b)=>a.id.localeCompare(b.id,undefined,{numeric:true}));}
+ function getAsset(rel,variant='video'){const f=mediaPath(rel),s=subtitles(f);const file=({video:f,original:s.original,translated:s.translated,soft:f+'.studio-soft.mp4',burn:f+'.studio-burn.mp4',dub:f+'.studio-dub.mp4'})[variant];if(!file||!regular(file))throw Error('File chưa tồn tại.');return file;}
+ function snapshot(){return {root,library:library(),jobs:db.prepare('SELECT id,media,kind,status,percent,detail,stage,created,updated FROM studio_jobs ORDER BY created DESC LIMIT 200').all(),active:active?.id||null};}
+ function saveCheckpoint(id,stage,value){db.prepare('UPDATE studio_jobs SET stage=?,checkpoint=?,updated=? WHERE id=?').run(stage,JSON.stringify(value),new Date().toISOString(),id);}
+ function seriesId(rel){const file=mediaPath(rel),folder=relative(root,dirname(file));return shortHash(folder==='Imported'?relative(root,file):(folder||relative(root,file)));}
+ function markVerified(engine,details=''){db.prepare('INSERT INTO studio_engine_checks VALUES (?,?,?) ON CONFLICT(engine) DO UPDATE SET verified_at=excluded.verified_at,details=excluded.details').run(engine,new Date().toISOString(),String(details).slice(0,300));}
+ function update(id,status,percent,detail){db.prepare('UPDATE studio_jobs SET status=?,percent=?,detail=?,updated=? WHERE id=?').run(status,percent,clean(detail),new Date().toISOString(),id);}
+ function updateStage(id,stage,percent,detail){db.prepare('UPDATE studio_jobs SET status=?,stage=?,percent=?,detail=?,updated=? WHERE id=?').run('running',stage,Math.min(99,Math.max(0,Math.round(percent))),clean(detail),new Date().toISOString(),id);}
+ async function withVoicePreview(task){if(active)throw Error('Một tác vụ AI khác đang chạy; hãy chờ tác vụ đó xong rồi thử preview.');voicePreviewPending++;let release;const previous=voicePreviewTail;voicePreviewTail=new Promise(resolvePromise=>{release=resolvePromise;});try{await previous;if(active)throw Error('Một tác vụ AI khác đang chạy; hãy thử preview sau.');return await task();}finally{voicePreviewPending--;release();if(!active&&!closing)void pump();}}
+ function options(b){const model=String(b.model||'qwen3:8b'),whisperModel=String(b.whisperModel||'mlx-community/whisper-small-mlx'),source=String(b.source||'zh'),target=String(b.target||'vi'),batchSize=Number(b.batchSize||12),mode=b.mode==='burn'?'burn':'soft',tts=String(b.tts||'voxcpm2'),voiceSample=String(b.voiceSample||''),voiceText=String(b.voiceText||'').trim();if(!/^[\w.:-]+$/.test(model)||!/^mlx-community\/[\w.-]+$/.test(whisperModel)||!['zh','en','ja','ko','vi','auto'].includes(source)||!['vi','en','zh','ja','ko'].includes(target)||!Number.isInteger(batchSize)||batchSize<1||batchSize>30||!['voxcpm2','linh'].includes(tts)||voiceSample.length>2048||voiceText.length>5000)throw Error('Cấu hình AI không hợp lệ.');if(model.endsWith('-cloud')||model.endsWith(':cloud'))throw Error('Chỉ chọn model Ollama chạy local.');return {model,whisperModel,source,target,batchSize,mode,tts,voiceSample,voiceText};}
+ function enqueue(b){
+  if(closing)throw Error('Ứng dụng đang đóng.');
+  if(b.authorized!==true)throw Error('Xác nhận quyền xử lý nội dung.');
+  if(!['transcribe','translate','export','pipeline','dub','dub-auto'].includes(b.kind))throw Error('Tác vụ không hợp lệ.');
+  const f=mediaPath(b.media),o=options(b),s=subtitles(f),auto=b.kind==='dub-auto';
+  if(b.kind==='translate'&&!regular(s.original))throw Error('Chưa có phụ đề gốc.');
+  if(b.kind==='export'&&!regular(s.translated)&&!regular(s.original))throw Error('Chưa có phụ đề.');
+  if(b.kind==='dub'&&!regular(s.translated))throw Error('Cần có phụ đề tiếng Việt đã dịch trước khi lồng tiếng.');
+  if((b.kind==='dub'||auto)&&o.target!=='vi')throw Error('Hãy chọn “Dịch sang Tiếng Việt” trước khi lồng tiếng.');
+  if(auto){if(!speakerReady())throw Error('Thiếu Pyannote/SpeechBrain. Chạy npm run setup:speakers.');if(o.tts==='voxcpm2'&&!voiceReady())throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');if(o.tts==='linh'&&!existsSync('/usr/bin/say'))throw Error('Không tìm thấy giọng tổng hợp macOS.');if(regular(f+'.studio-dub.mp4'))throw Error('Video lồng tiếng đã tồn tại; không ghi đè.');}
+  if(b.kind==='dub'&&o.tts==='voxcpm2'){if(b.voiceAuthorized!==true)throw Error('Xác nhận bạn có quyền sử dụng mẫu giọng này.');if(!isAbsolute(o.voiceSample)||!existsSync(o.voiceSample)||lstatSync(o.voiceSample).isSymbolicLink()||!lstatSync(o.voiceSample).isFile()||lstatSync(o.voiceSample).size>100_000_000||!audioExt.has(extname(o.voiceSample).toLowerCase()))throw Error('Nhập đường dẫn tuyệt đối đến file mẫu giọng WAV/AIFF/FLAC/MP3/M4A hợp lệ (tối đa 100 MB).');if(!o.voiceText)throw Error('Nhập nguyên văn lời thoại trong file mẫu giọng.');if(!existsSync(voicePythonPath()))throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');o.voiceSample=realpathSync(o.voiceSample);}
+  if(b.kind==='dub'&&o.tts==='linh'&&!existsSync('/usr/bin/say'))throw Error('Không tìm thấy giọng đọc macOS.');
+  if(db.prepare("SELECT id FROM studio_jobs WHERE media=? AND status IN ('queued','running','needs_review')").get(b.media))throw Error('Video đã có tác vụ đang chờ, chạy hoặc cần duyệt.');
+  const id=randomUUID(),now=new Date().toISOString();
+  db.prepare('INSERT INTO studio_jobs(id,media,kind,options,status,percent,detail,created,updated,stage,checkpoint) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,b.media,b.kind,JSON.stringify(o),'queued',0,'Đang chờ',now,now,'queued','{}');
+  void pump();return {id};
+ }
+ async function pump(){
+  if(active||closing)return;
+  if(voicePreviewPending){voicePreviewTail.then(()=>void pump());return;}
+  const j=db.prepare("SELECT * FROM studio_jobs WHERE status='queued' ORDER BY created LIMIT 1").get();
+  if(!j)return;
+  const controller=new AbortController();active={id:j.id,controller,promise:null};
+  active.promise=Promise.resolve().then(async()=>{
+   try{
+    const file=mediaPath(j.media),s=subtitles(file),opts=JSON.parse(j.options),signal=controller.signal;
+    if(j.kind==='dub-auto'){
+     const output=file+'.studio-dub.mp4',series=seriesId(j.media),workDir=resolve(root,'.download-state','dubbing','jobs',j.id);
+     const progress=(p,d)=>{const text=String(d||'');const stage=/Demucs/i.test(text)?'separating':/Pyannote|speaker/i.test(text)?'diarizing':/Whisper|nhận diện lời thoại/i.test(text)?'transcribing':/Ollama|dịch/i.test(text)?'translating':/VoxCPM/i.test(text)?'generating':/ghép/i.test(text)?'muxing':/âm thanh/i.test(text)?'extracting':j.stage==='generating'?'generating':'preparing';updateStage(j.id,stage,p,d);};
+     if(j.stage==='generating'){
+      const cp=JSON.parse(j.checkpoint||'{}'),replaceOutput=cp.replaceOutput===true,assignments={};if(regular(output)&&!replaceOutput)throw Error('File lồng tiếng đã tồn tại; không ghi đè.');
+      for(const speakerId of new Set(cp.cues.map(c=>c.speakerId).filter(Boolean))){
+       const row=db.prepare("SELECT p.id,p.reference_audio,p.reference_text FROM studio_speaker_assignments a JOIN voice_profiles p ON p.id=a.profile_id WHERE a.media=? AND a.speaker_id=? AND a.series_id=? AND a.status='matched' AND p.consent_status='approved'").get(j.media,speakerId,series);
+       if(row)assignments[speakerId]={id:row.id,referenceAudio:safeProfileAudio(row.id),referenceText:row.reference_text};
+      }
+      await engines.generateAutomaticDub(file,output,cp,assignments,opts,{signal,progress,cacheDir:resolve(root,'.download-state','dubbing','cache'),replace:replaceOutput});
+      cp.replaceOutput=false;saveCheckpoint(j.id,'done',cp);
+      if(opts.tts==='linh')markVerified('macos-say','Explicit local synthetic voice selected; this is not voice cloning.');else markVerified('voxcpm2','VoxCPM2 generated mapped speaker segments with reference audio and transcript; ECAPA preview available.');markVerified('demucs','Demucs separated vocals/background.');markVerified('ffmpeg','FFmpeg mixed and muxed the dubbed video.');
+      update(j.id,'done',100,opts.tts==='linh'?'Đã tạo video bằng giọng tổng hợp local; đây không phải giọng clone.':'Đã lồng tiếng clone theo từng speaker.');
+     }else{
+      const profiles=db.prepare("SELECT id,character_name AS label,embedding_json AS embedding FROM voice_profiles WHERE series_id=? AND consent_status='approved'").all(series);
+      const cp=await engines.prepareAutomaticDub(file,s.original,s.translated,opts,{signal,progress,workDir,profiles});
+      cp.seriesId=series;cp.media=j.media;saveCheckpoint(j.id,'needs_review',cp);
+      for(const engine of cp.verifiedEngines||[])markVerified(engine,`Automatic dubbing inference succeeded: ${engine}.`);
+      if((cp.speakers||[]).length===0)throw Error('Không nhận diện được người nói; hãy kiểm tra âm thanh và thử lại.');
+      for(const speaker of cp.speakers||[]){const match=confidentProfileMatch(speaker.matches);db.prepare("INSERT INTO studio_speaker_assignments(media,speaker_id,series_id,profile_id,score,status) VALUES (?,?,?,?,?,?) ON CONFLICT(media,speaker_id) DO UPDATE SET series_id=excluded.series_id,profile_id=excluded.profile_id,score=excluded.score,status=excluded.status").run(j.media,speaker.speaker_id,series,match?.profileId||null,match?.score??null,match?'matched':'needs_review');}
+      update(j.id,'needs_review',100,'Phân tích xong; duyệt mẫu giọng và ghép từng speaker với voice profile trước khi tạo video.');
+     }
+    }else{
+     const stages=j.kind==='pipeline'?['transcribe','translate','export']:[j.kind];
+     for(let i=0;i<stages.length;i++){
+      signal.throwIfAborted();const stage=stages[i],progress=(p,d)=>update(j.id,'running',Math.min(99,Math.round((i+Math.max(0,Math.min(100,p)/100))/stages.length*100)),d);
+      progress(0,stage);const output=stage==='transcribe'?s.original:stage==='translate'?s.translated:stage==='dub'?file+'.studio-dub.mp4':file+`.studio-${opts.mode}.mp4`;
+      if(regular(output)){if(j.kind==='pipeline'){progress(100,'Bỏ qua file đã tồn tại');continue;}throw Error('File đầu ra đã tồn tại; không ghi đè.');}
+      if(stage==='transcribe'){await engines.transcribe(file,output,opts,{signal,progress});markVerified('mlx-whisper',opts.whisperModel);}
+      else if(stage==='translate'){await engines.translate(s.original,output,opts,{signal,progress});markVerified('ollama',opts.model);}
+      else if(stage==='dub'){await engines.dubVideo(file,s.translated,output,opts,{signal,progress});markVerified('demucs','Demucs split vocals/background.');markVerified(opts.tts==='linh'?'macos-say':'voxcpm2','Voice generation succeeded.');}
+      else{await engines.exportVideo(file,regular(s.translated)?s.translated:s.original,output,opts,{signal,progress});markVerified('ffmpeg','Video export succeeded.');}
+     }
+     update(j.id,'done',100,'Hoàn tất');
+    }
+   }catch(e){update(j.id,controller.signal.aborted?'canceled':'failed',0,controller.signal.aborted?'Đã hủy':e.message);}
+   finally{active=null;if(!closing)void pump();}
+  });
+  await active.promise;
+ }
+ function cancel(id){const j=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(id);if(!j||!['queued','running','pending','needs_review'].includes(j.status))throw Error('Không thể hủy tác vụ.');if(active?.id===id)active.controller.abort();else update(id,'canceled',0,'Đã hủy');return {ok:true};}
+ function retry(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const j=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.id);if(!j||!['failed','pending','canceled'].includes(j.status))throw Error('Không thể thử lại.');if(db.prepare("SELECT id FROM studio_jobs WHERE media=? AND status IN ('queued','running','needs_review')").get(j.media))throw Error('Video đang có tác vụ.');if(j.kind==='dub-auto'&&j.stage==='needs_review'){update(j.id,'needs_review',100,'Phân tích đã checkpoint; tiếp tục duyệt speaker.');return {ok:true};}const retryOptions=JSON.parse(j.options||'{}');if(j.kind==='dub-auto'&&j.stage==='generating'&&retryOptions.tts!=='linh'&&b.voiceAuthorized!==true)throw Error('Xác nhận lại quyền nhân bản trước khi tiếp tục lồng tiếng.');update(j.id,'queued',0,'Đang chờ');void pump();return {ok:true};}
+ function checkpointFor(job){try{return JSON.parse(job?.checkpoint||'{}');}catch{throw Error('Checkpoint lồng tiếng bị hỏng; không thể tiếp tục an toàn.');}}
+ function voiceLibrary(media){const series=seriesId(media);return db.prepare("SELECT id,series_id,origin_speaker_id,character_name,reference_text,quality,consent_status,created_at,updated_at FROM voice_profiles WHERE series_id=? AND consent_status='approved' ORDER BY created_at").all(series);}
+ function getSpeakerReview(id){
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(id);if(!job||job.kind!=='dub-auto')throw Error('Không tìm thấy tác vụ lồng tiếng tự động.');
+  const cp=checkpointFor(job),series=cp.seriesId||seriesId(job.media),jobOptions=JSON.parse(job.options||'{}');
+  const assignments=db.prepare('SELECT speaker_id,profile_id,score,status FROM studio_speaker_assignments WHERE media=? AND series_id=?').all(job.media,series),profiles=voiceLibrary(job.media);
+  const speakers=(cp.speakers||[]).map(s=>{const sampleUrl=candidate=>`/api/studio/speaker-sample?job=${encodeURIComponent(job.id)}&speaker=${encodeURIComponent(s.speaker_id)}&candidate=${encodeURIComponent(candidate.candidate_id||'')}`;const clean=candidate=>candidate?{...candidate,candidateId:candidate.candidate_id,path:undefined,sampleUrl:sampleUrl(candidate)}:null;return {speakerId:s.speaker_id,turnCount:s.turn_count,reference:clean(s.reference),candidates:(s.candidates||[]).map(clean),matches:s.matches||[],assignment:assignments.find(a=>a.speaker_id===s.speaker_id)||null};});
+  const cues=(cp.cues||[]).map(cue=>({...cue,speakerConfidenceStatus:cueConfidenceStatus(cue),suggestedSpeakerId:cue.suggestedSpeakerId||cue.speakerId||null}));
+  return {job:{id:job.id,media:job.media,status:job.status,stage:job.stage,percent:job.percent,detail:job.detail,tts:jobOptions.tts||'voxcpm2'},seriesId:series,speakers,turns:cp.turns||[],exclusiveTurns:cp.exclusiveTurns||[],cues,profiles,alignmentReport:cp.alignmentReport||null,benchmark:cp.benchmark||null};
+ }
+ function safeCandidate(jobId,speakerId,candidateId){const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(jobId);if(!job||job.kind!=='dub-auto')throw Error('Không tìm thấy mẫu speaker.');const cp=checkpointFor(job),speaker=(cp.speakers||[]).find(s=>s.speaker_id===speakerId),candidate=candidateId?(speaker?.candidates||[]).find(c=>c.candidate_id===candidateId):speaker?.reference;if(!candidate?.path)throw Error('Speaker chưa có mẫu giọng đủ rõ; không thể clone tự động.');const base=resolve(root,'.download-state','dubbing','jobs',jobId),path=resolve(candidate.path),rel=relative(base,path);if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)||!regular(path)||realpathSync(path)!==resolve(realpathSync(base),rel)||statSync(path).size>20_000_000)throw Error('Mẫu giọng không nằm trong vùng phân tích an toàn.');return path;}
+ async function getCueAudio(jobId,index){
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(jobId);if(!job||job.kind!=='dub-auto')throw Error('Không tìm thấy tác vụ lồng tiếng.');
+  const cp=checkpointFor(job),cue=cp.cues?.[Number(index)];if(!cue)throw Error('Không tìm thấy câu thoại trong timeline.');
+  const base=resolve(root,'.download-state','dubbing','jobs',jobId),source=resolve(cp.vocalsAudio||cp.sourceAudio||''),rel=relative(base,source);
+  if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)||!regular(source)||realpathSync(source)!==resolve(realpathSync(base),rel))throw Error('Không tìm thấy audio gốc an toàn cho câu thoại.');
+  const start=Math.max(0,Number(cue.start)-0.35),end=Math.min(Number(cp.duration)||Number(cue.end),Number(cue.end)+0.35);if(end<=start)throw Error('Khoảng audio câu thoại không hợp lệ.');
+  const folder=resolve(root,'.download-state','dubbing','cache','cue-audio');await mkdir(folder,{recursive:true});const output=resolve(folder,`${shortHash(`${jobId}:${index}:${start}:${end}`)}.wav`);
+  if(!regular(output))await new Promise((resolvePromise,reject)=>{const child=spawn('ffmpeg',['-nostdin','-v','error','-y','-ss',String(start),'-i',source,'-t',String(end-start),'-ac','1','-ar','16000','-c:a','pcm_s16le',output],{stdio:'ignore'});child.once('error',reject);child.once('close',code=>code===0?resolvePromise():reject(Error('Không thể cắt audio câu thoại.')));});
+  return output;
+ }
+ function safeProfileAudio(id){const p=db.prepare("SELECT reference_audio FROM voice_profiles WHERE id=? AND consent_status='approved'").get(id);if(!p)throw Error('Không tìm thấy voice profile đã được duyệt.');const base=resolve(root,'.download-state','voice-library'),path=resolve(root,p.reference_audio),rel=relative(base,path);if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)||!regular(path)||realpathSync(path)!==resolve(realpathSync(root),p.reference_audio))throw Error('File mẫu giọng không hợp lệ.');return path;}
+ async function reviewSpeaker(b){
+  if(b.authorized!==true)throw Error('Cần xác nhận quyền xử lý nội dung.');
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.jobId);if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Tác vụ không ở bước duyệt speaker.');
+  const cp=checkpointFor(job),series=cp.seriesId||seriesId(job.media),speaker=(cp.speakers||[]).find(s=>s.speaker_id===b.speakerId);if(!speaker)throw Error('Speaker không thuộc video này.');if(b.action!=='unmap'&&b.voiceAuthorized!==true)throw Error('Xác nhận quyền hoặc sự đồng ý cho giọng đã chọn.');
+  const now=new Date().toISOString();let profileId=null,score=null;
+  if(b.action==='approve'){
+   const selected=(speaker.candidates||[]).find(c=>c.candidate_id===b.candidateId)||speaker.reference,embedding=selected?.embedding||speaker.embedding;
+   if(!selected?.transcript||!Array.isArray(embedding)||!embedding.length)throw Error('Thiếu transcript hoặc ECAPA embedding cho mẫu giọng này.');
+   if((selected.score<50||selected.issues?.length)&&b.acceptQuality!==true)throw Error('Mẫu giọng có cảnh báo chất lượng; nghe thử và xác nhận rõ trước khi dùng.');
+   const candidate=safeCandidate(job.id,speaker.speaker_id,selected.candidate_id),name=String(b.characterName||'').trim().slice(0,100),id=randomUUID(),folder=resolve(root,'.download-state','voice-library'),dest=resolve(folder,`${id}.wav`);await mkdir(folder,{recursive:true});
+   try{await copyFile(candidate,dest,1);db.prepare('INSERT INTO voice_profiles VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,series,speaker.speaker_id,name,relative(root,dest),selected.transcript,JSON.stringify(embedding),Number(selected.score)||0,'approved',now,now);}catch(error){await unlink(dest).catch(()=>{});throw error;}speaker.reference=selected;speaker.embedding=embedding;saveCheckpoint(job.id,'needs_review',cp);profileId=id;
+  }else if(b.action==='match'){
+   const profile=db.prepare("SELECT id FROM voice_profiles WHERE id=? AND series_id=? AND consent_status='approved'").get(String(b.profileId||''),series);if(!profile)throw Error('Chỉ ghép với voice profile đã được duyệt trong cùng series.');profileId=profile.id;score=(speaker.matches||[]).find(m=>m.profileId===profileId)?.score??null;
+  }else if(b.action==='unmap'){
+   db.prepare("INSERT INTO studio_speaker_assignments VALUES (?,?,?,NULL,NULL,'unmapped') ON CONFLICT(media,speaker_id) DO UPDATE SET profile_id=NULL,score=NULL,status='unmapped'").run(job.media,speaker.speaker_id,series);return getSpeakerReview(job.id);
+  }else throw Error('Thao tác speaker không hợp lệ.');
+  db.prepare("INSERT INTO studio_speaker_assignments VALUES (?,?,?,?,?,'matched') ON CONFLICT(media,speaker_id) DO UPDATE SET profile_id=excluded.profile_id,score=excluded.score,status='matched'").run(job.media,speaker.speaker_id,series,profileId,score);
+  return getSpeakerReview(job.id);
+ }
+ async function reviewSpeakersBulk(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và sự đồng ý phù hợp cho từng giọng đã chọn.');
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.jobId);if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Tác vụ không ở bước duyệt speaker.');
+  if(!Array.isArray(b.items)||!b.items.length||b.items.length>40)throw Error('Chọn từ 1 đến 40 mẫu giọng để duyệt cùng lúc.');
+  const cp=checkpointFor(job),series=cp.seriesId||seriesId(job.media),now=new Date().toISOString(),folder=resolve(root,'.download-state','voice-library');await mkdir(folder,{recursive:true});
+  const prepared=b.items.map(item=>{const speaker=(cp.speakers||[]).find(s=>s.speaker_id===item.speakerId);const candidate=(speaker?.candidates||[]).find(c=>c.candidate_id===item.candidateId)||speaker?.reference;const embedding=candidate?.embedding||speaker?.embedding;if(!speaker||!candidate?.transcript||!Array.isArray(embedding)||!embedding.length)throw Error(`Mẫu của ${item.speakerId||'speaker'} thiếu transcript hoặc embedding.`);if((candidate.score<50||candidate.issues?.length)&&item.acceptQuality!==true)throw Error(`Mẫu của ${item.speakerId} có cảnh báo chất lượng; xác nhận riêng hoặc bỏ khỏi nhóm.`);return {item,speaker,candidate,embedding,path:safeCandidate(job.id,speaker.speaker_id,candidate.candidate_id),id:randomUUID(),name:String(item.characterName||'').trim().slice(0,100)};});
+  if(new Set(prepared.map(entry=>entry.speaker.speaker_id)).size!==prepared.length)throw Error('Mỗi speaker chỉ được duyệt một mẫu trong cùng thao tác.');
+  const destinations=[];
+  try{
+   for(const entry of prepared){const dest=resolve(folder,`${entry.id}.wav`);await copyFile(entry.path,dest,1);destinations.push(dest);entry.dest=dest;}
+   db.exec('BEGIN IMMEDIATE');
+   try{for(const entry of prepared){db.prepare('INSERT INTO voice_profiles VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(entry.id,series,entry.speaker.speaker_id,entry.name,relative(root,entry.dest),entry.candidate.transcript,JSON.stringify(entry.embedding),Number(entry.candidate.score)||0,'approved',now,now);db.prepare("INSERT INTO studio_speaker_assignments VALUES (?,?,?,?,?,'matched') ON CONFLICT(media,speaker_id) DO UPDATE SET profile_id=excluded.profile_id,score=excluded.score,status='matched'").run(job.media,entry.speaker.speaker_id,series,entry.id,null);}db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}
+   for(const entry of prepared){entry.speaker.reference=entry.candidate;entry.speaker.embedding=entry.embedding;}saveCheckpoint(job.id,'needs_review',cp);
+  }catch(error){for(const path of destinations)await unlink(path).catch(()=>{});throw error;}
+  return getSpeakerReview(job.id);
+ }
+ async function saveTimeline(b){
+  if(b.authorized!==true)throw Error('Xác nhận quyền xử lý nội dung.');const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.jobId);if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Timeline chỉ có thể sửa trong bước duyệt.');if(!Array.isArray(b.cues)||!b.cues.length||b.cues.length>20000)throw Error('Timeline trống hoặc quá dài.');
+  const cp=checkpointFor(job),known=new Set((cp.speakers||[]).map(s=>s.speaker_id));const cues=b.cues.map((c,i)=>{const start=Number(c.start),end=Number(c.end),text=String(c.text||'').trim(),speakerId=c.speakerId?String(c.speakerId):null;if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>cp.duration||!text||text.length>4000||(speakerId&&!known.has(speakerId)))throw Error(`Dòng ${i+1} trong timeline không hợp lệ.`);const speakerConfirmed=Boolean(c.speakerConfirmed);return {...c,start,end,text,speakerId,speakerConfirmed,speakerConfidenceStatus:speakerConfirmed?'MANUALLY_CONFIRMED':cueConfidenceStatus(c)};}).sort((a,b)=>a.start-b.start);
+  cp.cues=cues;saveCheckpoint(job.id,'needs_review',cp);const assigned=cues.filter(c=>c.speakerId&&(['HIGH_CONFIDENCE','MANUALLY_CONFIRMED'].includes(c.speakerConfidenceStatus)||c.speakerConfirmed)).length,unresolved=cues.length-assigned;update(job.id,'needs_review',100,unresolved?`${assigned}/${cues.length} câu đã xác nhận speaker; còn ${unresolved} câu cần duyệt.`:`Đã xác nhận speaker cho ${cues.length} câu; sẵn sàng tiếp tục lồng tiếng.`);await atomicText(subtitles(mediaPath(job.media)).translated,toSrt(cues),{replace:true});return getSpeakerReview(job.id);
+ }
+ function continueDub(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và nhân bản các giọng đã chọn.');const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.jobId);if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Tác vụ không chờ duyệt.');
+  const jobOptions=JSON.parse(job.options||'{}'),clone=jobOptions.tts==='voxcpm2';
+  if(clone&&b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền nhân bản các mẫu đã chọn.');
+  if(!clone&&jobOptions.tts!=='linh')throw Error('Chọn rõ VoxCPM2 clone hoặc giọng tổng hợp local trước khi tiếp tục.');
+  const cp=checkpointFor(job),series=cp.seriesId||seriesId(job.media),pending=(cp.cues||[]).filter(c=>!c.speakerId||(!['HIGH_CONFIDENCE','MANUALLY_CONFIRMED'].includes(cueConfidenceStatus(c))&&c.speakerConfirmed!==true));if(pending.length)throw Error(`Còn ${pending.length} câu cần xác nhận speaker trong timeline trước khi tiếp tục lồng tiếng.`);const speakerIds=[...new Set((cp.cues||[]).map(c=>c.speakerId))];if(!speakerIds.length||speakerIds.includes(null))throw Error('Còn câu thoại chưa xác định speaker; chỉnh timeline trước khi tiếp tục.');
+  if(clone)for(const id of speakerIds){const row=db.prepare("SELECT 1 FROM studio_speaker_assignments a JOIN voice_profiles p ON p.id=a.profile_id WHERE a.media=? AND a.speaker_id=? AND a.series_id=? AND a.status='matched' AND p.consent_status='approved'").get(job.media,id,series);if(!row)throw Error(`Speaker ${id} chưa được ghép với voice profile đã duyệt.`);}
+  db.prepare("UPDATE studio_jobs SET status='queued',stage='generating',percent=0,detail='Đang chờ tổng hợp giọng từng speaker.',updated=? WHERE id=?").run(new Date().toISOString(),job.id);void pump();return {id:job.id};
+ }
+ async function renameProfile(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const name=String(b.characterName||'').trim().slice(0,100);db.prepare("UPDATE voice_profiles SET character_name=?,updated_at=? WHERE id=? AND series_id=? AND consent_status='approved'").run(name,new Date().toISOString(),String(b.profileId||''),seriesId(b.media));return voiceLibrary(b.media);}
+ async function revokeProfile(b){
+  if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');
+  const row=db.prepare("SELECT * FROM voice_profiles WHERE id=? AND series_id=? AND consent_status='approved'").get(String(b.profileId||''),seriesId(b.media));if(!row)throw Error('Không tìm thấy voice profile.');
+  const affectedMedia=db.prepare('SELECT DISTINCT media FROM studio_speaker_assignments WHERE profile_id=?').all(row.id).map(item=>item.media),now=new Date().toISOString();
+  db.prepare("UPDATE voice_profiles SET consent_status='revoked',updated_at=? WHERE id=?").run(now,row.id);
+  db.prepare("UPDATE studio_speaker_assignments SET profile_id=NULL,status='needs_review',score=NULL WHERE profile_id=?").run(row.id);
+  for(const media of affectedMedia)db.prepare("UPDATE studio_jobs SET status='canceled',percent=0,detail='Đã hủy vì voice profile bị thu hồi.',updated=? WHERE media=? AND kind='dub-auto' AND status IN ('queued','pending','needs_review')").run(now,media);
+  const activeJob=active&&db.prepare('SELECT media,kind FROM studio_jobs WHERE id=?').get(active.id);
+  if(activeJob?.kind==='dub-auto'&&affectedMedia.includes(activeJob.media)){active.controller.abort();await active.promise;}
+  const path=resolve(root,row.reference_audio);await unlink(path).catch(()=>{});
+  const cache=resolve(root,'.download-state','dubbing','cache');if(existsSync(cache))for(const name of readdirSync(cache))if(name.startsWith(row.id+'-'))await unlink(resolve(cache,name)).catch(()=>{});
+  await unlink(resolve(root,'.download-state','voice-library','previews',`${row.id}.wav`)).catch(()=>{});return {ok:true};
+ }
+ async function makeVoicePreview(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và quyền nhân bản mẫu giọng.');
+  if(!voiceReady())throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');
+  const media=String(b.media||''),id=String(b.profileId||''),series=seriesId(media),profile=db.prepare("SELECT id,reference_audio,reference_text FROM voice_profiles WHERE id=? AND series_id=? AND consent_status='approved'").get(id,series);
+  if(!profile)throw Error('Chỉ có thể nghe thử profile đã duyệt trong cùng series.');
+  const text=String(b.text||'Xin chào. Đây là giọng thử tiếng Việt.').trim();if(!text||text.length>200)throw Error('Câu nghe thử phải từ 1 đến 200 ký tự.');
+  const folder=resolve(root,'.download-state','voice-library','previews');await mkdir(folder,{recursive:true});const output=resolve(folder,`${id}.wav`);
+  const result=await withVoicePreview(()=>engines.previewAutomaticVoice({id:profile.id,referenceAudio:safeProfileAudio(profile.id),referenceText:profile.reference_text},text,output,{cacheDir:resolve(root,'.download-state','dubbing','cache')}));
+  markVerified('voxcpm2','VoxCPM2 generated preview with reference audio and reference transcript; ECAPA diagnostic completed.');return {url:`/api/studio/voice-preview?id=${encodeURIComponent(id)}`,metrics:result?.metrics||null,verification:result?.verification||null};
+ }
+ async function previewSpeakerCandidate(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và quyền nhân bản mẫu giọng.');if(!voiceReady())throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(String(b.jobId||''));if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Tác vụ không ở bước duyệt speaker.');
+  const cp=checkpointFor(job),speaker=(cp.speakers||[]).find(item=>item.speaker_id===String(b.speakerId||'')),candidate=(speaker?.candidates||[]).find(item=>item.candidate_id===String(b.candidateId||''));if(!candidate)throw Error('Không tìm thấy mẫu giọng được chọn.');
+  if(!candidate.transcript||!Array.isArray(candidate.embedding)||!candidate.embedding.length)throw Error('Mẫu này chưa có transcript hoặc embedding ECAPA.');if((candidate.issues||[]).length&&b.acceptQuality!==true)throw Error('Mẫu có cảnh báo chất lượng; nghe mẫu gốc và xác nhận rõ trước khi tạo clone thử.');
+  const referenceAudio=safeCandidate(job.id,speaker.speaker_id,candidate.candidate_id),key=shortHash(`${job.id}:${speaker.speaker_id}:${candidate.candidate_id}`),folder=resolve(root,'.download-state','dubbing','jobs',job.id,'candidate-previews');await mkdir(folder,{recursive:true});const output=resolve(folder,`${key}.wav`);
+  const result=await withVoicePreview(()=>engines.previewAutomaticVoice({id:key,referenceAudio,referenceText:candidate.transcript},String(b.text||'Xin chào. Đây là câu thử giọng tiếng Việt.'),output,{cacheDir:resolve(root,'.download-state','dubbing','cache')}));
+  return {url:`/api/studio/speaker-preview?job=${encodeURIComponent(job.id)}&speaker=${encodeURIComponent(speaker.speaker_id)}&candidate=${encodeURIComponent(candidate.candidate_id)}`,metrics:result?.metrics||null,verification:result?.verification||null};
+ }
+ async function previewSpeakerCandidates(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và quyền nhân bản mẫu giọng.');if(!voiceReady())throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(String(b.jobId||''));if(!job||job.kind!=='dub-auto'||job.status!=='needs_review')throw Error('Tác vụ không ở bước duyệt speaker.');
+  const cp=checkpointFor(job),speaker=(cp.speakers||[]).find(item=>item.speaker_id===String(b.speakerId||''));if(!speaker)throw Error('Không tìm thấy speaker cần thử giọng.');
+  const candidates=(speaker.candidates||[]).filter(candidate=>candidate.transcript&&Array.isArray(candidate.embedding)&&candidate.embedding.length&&(!candidate.issues?.length||b.acceptQuality===true)).sort((a,z)=>(Number(z.score)||0)-(Number(a.score)||0)).slice(0,3);
+  if(!candidates.length)throw Error('Không có mẫu sạch đủ điều kiện. Hãy nghe mẫu gốc và xác nhận rõ cảnh báo chất lượng nếu muốn thử mẫu đó.');
+  const text=String(b.text||'Xin chào. Đây là câu thử giọng tiếng Việt.').trim();if(!text||text.length>200)throw Error('Câu nghe thử phải từ 1 đến 200 ký tự.');
+  const folder=resolve(root,'.download-state','dubbing','jobs',job.id,'candidate-previews');await mkdir(folder,{recursive:true});
+  const inputs=candidates.map(candidate=>({id:shortHash(`${job.id}:${speaker.speaker_id}:${candidate.candidate_id}`),candidateId:candidate.candidate_id,quality:candidate.score,referenceAudio:safeCandidate(job.id,speaker.speaker_id,candidate.candidate_id),referenceText:candidate.transcript,output:resolve(folder,`${shortHash(`${job.id}:${speaker.speaker_id}:${candidate.candidate_id}`)}.wav`)}));
+  const result=await withVoicePreview(()=>engines.previewAutomaticVoiceCandidates(inputs,text,{cacheDir:resolve(root,'.download-state','dubbing','cache')}));
+  return {...result,results:(result.results||[]).map(({output,...item})=>({...item,url:`/api/studio/speaker-preview?job=${encodeURIComponent(job.id)}&speaker=${encodeURIComponent(speaker.speaker_id)}&candidate=${encodeURIComponent(item.candidateId)}`}))};
+ }
+ function safeSpeakerPreview(jobId,speakerId,candidateId){
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(String(jobId||''));if(!job||job.kind!=='dub-auto')throw Error('Không tìm thấy preview speaker.');safeCandidate(job.id,String(speakerId||''),String(candidateId||''));const key=shortHash(`${job.id}:${speakerId}:${candidateId}`),base=resolve(root,'.download-state','dubbing','jobs',job.id,'candidate-previews'),path=resolve(base,`${key}.wav`),rel=relative(base,path);if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)||!regular(path)||realpathSync(path)!==resolve(realpathSync(base),`${key}.wav`))throw Error('Chưa có preview clone cho mẫu này.');return path;
+ }
+ function safeVoicePreview(id){if(!/^[0-9a-f-]{36}$/i.test(String(id||'')))throw Error('Voice profile ID không hợp lệ.');const p=db.prepare("SELECT reference_audio FROM voice_profiles WHERE id=? AND consent_status='approved'").get(String(id||''));if(!p)throw Error('Voice profile không còn được duyệt.');const base=resolve(root,'.download-state','voice-library','previews'),path=resolve(base,`${id}.wav`),rel=relative(base,path);if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)||!regular(path)||realpathSync(path)!==resolve(realpathSync(base),`${id}.wav`))throw Error('Chưa có file nghe thử giọng.');return path;}
+ function regenerateSegment(b){
+  if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và nhân bản giọng.');
+  const job=db.prepare('SELECT * FROM studio_jobs WHERE id=?').get(b.jobId);if(!job||job.kind!=='dub-auto'||job.status!=='done')throw Error('Chỉ có thể tạo lại câu trong video lồng tiếng đã hoàn tất.');
+  if(db.prepare("SELECT id FROM studio_jobs WHERE media=? AND status IN ('queued','running','needs_review') AND id<>?").get(job.media,job.id))throw Error('Video đang có tác vụ khác.');
+  const cp=checkpointFor(job),index=Number(b.index),cue=cp.cues?.[index],speakerId=String(b.speakerId||''),text=String(b.text||'').trim(),start=Number(b.start),end=Number(b.end),known=(cp.speakers||[]).some(s=>s.speaker_id===speakerId);
+  if(!Number.isInteger(index)||!cue||!known||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>cp.duration||!text||text.length>4000)throw Error('Câu thoại mới không hợp lệ.');
+  const series=cp.seriesId||seriesId(job.media),profile=db.prepare("SELECT 1 FROM studio_speaker_assignments a JOIN voice_profiles p ON p.id=a.profile_id WHERE a.media=? AND a.speaker_id=? AND a.series_id=? AND a.status='matched' AND p.consent_status='approved'").get(job.media,speakerId,series);if(!profile)throw Error('Speaker chưa được ghép với voice profile còn hiệu lực.');
+  cp.cues[index]={...cue,start,end,speakerId,text};cp.replaceOutput=true;saveCheckpoint(job.id,'generating',cp);
+  db.prepare("UPDATE studio_jobs SET status='queued',stage='generating',percent=0,detail=?,updated=? WHERE id=?").run(`Đang tạo lại câu ${index+1} rồi ghép lại video.`,new Date().toISOString(),job.id);void pump();return {id:job.id};
+ }
+ async function importMedia(b){if(b.authorized!==true||typeof b.path!=='string'||!isAbsolute(b.path))throw Error('Nhập đường dẫn tuyệt đối và xác nhận quyền.');const src=realpathSync(b.path);if(!statSync(src).isFile()||!videoExt.has(extname(src).toLowerCase()))throw Error('Chỉ nhập file video local.');const meta=await probe(src);if(!meta.video||meta.duration<=0)throw Error('File video không hợp lệ.');const folder=resolve(root,'Imported');mkdirSync(folder,{recursive:true});if(realpathSync(folder)!==resolve(realpathSync(root),'Imported'))throw Error('Thư mục import không hợp lệ.');const dst=resolve(folder,`${safeName(basename(src,extname(src)))}-${shortHash(src)}${extname(src).toLowerCase()}`);if(!existsSync(dst)){try{await copyFile(src,dst,1);}catch(e){if(e.code!=='EEXIST'){await unlink(dst).catch(()=>{});throw e;}}}return {id:relative(root,dst)};}
+ async function saveSubtitle(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const f=mediaPath(b.media);if(!['original','translated'].includes(b.variant))throw Error('Loại phụ đề không hợp lệ.');if(db.prepare("SELECT id FROM studio_jobs WHERE media=? AND status IN ('queued','running','needs_review')").get(b.media))throw Error('Không chỉnh phụ đề khi tác vụ đang chạy hoặc cần duyệt.');const dst=subtitles(f)[b.variant];await atomicText(dst,toSrt(parseSrt(b.text)),{replace:b.replace===true});return {ok:true};}
+ async function health(){return inspectAI({pythonPath:pythonPath(),dubbingPythonPath:dubbingPythonPath(),speakerPythonPath:speakerPythonPath(),voicePythonPath:voicePythonPath(),verifications:db.prepare('SELECT engine,verified_at,details FROM studio_engine_checks').all()});}
+ return {snapshot,getAsset,enqueue,cancel,retry,importMedia,saveSubtitle,health,getSpeakerReview,reviewSpeaker,reviewSpeakersBulk,saveTimeline,continueDub,voiceLibrary,safeCandidate,safeProfileAudio,safeVoicePreview,safeSpeakerPreview,getCueAudio,makeVoicePreview,previewSpeakerCandidate,previewSpeakerCandidates,regenerateSegment,renameProfile,revokeProfile,async subtitle(rel,variant,vtt=false){const t=await readFile(getAsset(rel,variant),'utf8');return vtt?toVtt(parseSrt(t)):t;},async close(){closing=true;if(active){active.controller.abort();await active.promise;}db.close();}};
+}

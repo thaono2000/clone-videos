@@ -1,0 +1,148 @@
+# AI Video Studio v1.0.0 — Local workspace
+
+Ứng dụng local cho nội dung bạn có quyền tải và xử lý. Bản v1.0 nâng cấp trực tiếp từ Video Downloader v0.3.0; giữ nguyên thư mục video, cơ sở dữ liệu download và CLI. Web UI + API + persistent queue + AI subtitle + export + lồng tiếng local.
+
+## Yêu cầu (Mac Apple Silicon)
+
+- macOS arm64, Node.js >=22.13, FFmpeg/FFprobe, Chromium Playwright.
+- Python 3.12 để chạy MLX Whisper; Ollama chạy tại `127.0.0.1:11434` với model đã cài local. Không bắt buộc nếu chỉ download.
+- RAM 18 GB: mặc định Whisper small + Qwen3 8B; một tác vụ AI tại một thời điểm. Model lớn sẽ dùng nhiều RAM hơn. Cần dung lượng cho model, video, file xuất và audio tạm.
+
+## 1. Cài đặt lần đầu
+
+Tắt bản cũ bằng Ctrl+C. Giải nén ZIP vào thư mục mới; không xóa thư mục `~/Downloads/video-downloader` chứa dữ liệu thật.
+
+```bash
+cd ~/Downloads
+unzip ai-video-studio-v1.0.0.zip -d ai-video-studio-v1
+cd ai-video-studio-v1/video-downloader
+node -v
+ffmpeg -version
+npm install
+npm run setup
+```
+
+Nếu thiếu Node hoặc FFmpeg: `brew install node ffmpeg`. Lệnh `npm run setup` cài Chromium tương ứng với version Playwright. Không copy `node_modules` từ bản cũ.
+
+### Cài toàn bộ môi trường AI local
+
+```bash
+brew install python@3.12
+npm run setup:all
+```
+
+Lệnh này cài MLX Whisper, Demucs, Pyannote + SpeechBrain, VoxCPM2 MLX và Ollama; đồng thời tải Qwen3 8B chạy local. Model Whisper, Demucs và VoxCPM2 tải trọng số ở lần dùng đầu. Không có API AI trả phí.
+
+Pyannote Community-1 yêu cầu bạn chấp nhận điều khoản model trên Hugging Face. Sau đó đăng nhập tại Terminal, không dán token vào giao diện hoặc chat:
+
+```bash
+hf auth login
+```
+
+Ollama được khởi động thành service bởi setup. Để kiểm tra trạng thái package, model, runtime và inference riêng biệt:
+
+```bash
+npm run check:ai
+```
+
+Nếu cần cài riêng: `npm run setup:ai`, `setup:dubbing`, `setup:speakers`, `setup:voxcpm`, hoặc `setup:ollama`. Chỉ model Ollama local được dùng; ứng dụng gọi `127.0.0.1`.
+
+## 2. Chạy ứng dụng
+
+```bash
+npm run web
+```
+
+Mở http://127.0.0.1:4173. Giữ Terminal chạy. `PORT=4174 npm run web` nếu 4173 bị chiếm. Không mở port ra mạng ngoài. Bấm **Thư viện & AI Studio → Kiểm tra AI** để kiểm tra MLX/Ollama.
+
+## 3. Dán link → tải → dịch → xuất
+
+1. Tab **Tải video**: nhập URL trang video hoặc URL MP4/M3U8 được cung cấp hợp lệ.
+2. Xác nhận có quyền tải và lưu. Tùy chọn **Tự động tạo phụ đề tiếng Việt và xuất MP4 sau khi tải** để nối download với AI Studio. Auto mode cố định tiếng Trung → tiếng Việt, Whisper small, Qwen3 8B, soft subtitle; bỏ chọn nếu muốn dùng cấu hình khác.
+3. Chọn **Phân tích & tải tất cả** hoặc **Phân tích URL** rồi chọn tập. Nếu thiếu tập, hệ thống yêu cầu xác nhận danh sách trước khi tải.
+4. Theo dõi download. Video thành công tự vào thư viện; nếu bật auto AI, tác vụ pipeline được tạo trên server (không cần giữ tab UI mở). AI chạy tuần tự, download có thể chạy song song.
+5. Chuyển sang tab **Thư viện & AI Studio** để xem tiến độ, file SRT và MP4 đã xuất. Có thể hủy/thử lại tác vụ AI.
+
+Download engine giữ nguyên cơ chế kiểm tra nguồn v0.3.0: không tự chọn playlist ngẫu nhiên, dừng khi bị từ chối quyền truy cập/DRM. Chưa xác minh end-to-end trên website thực tế của bạn; nếu báo AMBIGUOUS thì cần nguồn tải hợp lệ được cung cấp hoặc selector phù hợp, không cố vượt giới hạn. Tùy chọn auto không bỏ qua điều kiện kiểm tra này.
+
+## 4. Video đã có sẵn / làm từng bước
+
+Tab **Thư viện & AI Studio** liệt kê tối đa 1500 file video từ thư mục lưu (bỏ qua symlink, file part, file export).
+
+- **Nhập file**: nhập đường dẫn tuyệt đối, ví dụ `/Users/you/Downloads/video.mp4`, xác nhận quyền xử lý. Tool kiểm tra video bằng ffprobe rồi copy vào `Imported/`.
+- Cấu hình ngôn ngữ nguồn/đích, model Whisper, model Ollama, batch dịch và chế độ xuất.
+- **Nhận diện**: FFmpeg tách WAV 16 kHz mono → MLX Whisper → SRT gốc. ASR chỉ hiển thị giai đoạn, không giả lập phần trăm chính xác.
+- **Dịch**: Ollama dịch SRT gốc theo lô, giữ ID và timestamp, thêm ngữ cảnh từ các câu trước, xác thực đủ ID. Model có thể trả lỗi; retry chạy lại tác vụ. `auto` để ASR tự nhận diện; dịch dựa vào lời thoại và ngữ cảnh.
+- **Xem / sửa SRT**: xem video (codec trình duyệt phải hỗ trợ), mở SRT gốc/đã dịch, nhập SRT từ file, sửa văn bản/timestamp, lưu và tải SRT. Có thể dùng SRT tự có để bỏ qua ASR. Preview track WebVTT tạo từ SRT.
+- **Xuất MP4**: ưu tiên SRT đã dịch, nếu chưa có dùng SRT gốc. Soft subtitle có thể bật/tắt, copy video stream, audio AAC. Burn-in gắn cứng phụ đề, encode video bằng libx264, cần FFmpeg có filter `subtitles`/libass và font phù hợp.
+- **Tự động lồng tiếng nhiều speaker**: chọn video hoặc bấm **Tự động lồng tiếng tất cả** cho các video đang hiển thị. Hệ thống tách lời/nhạc bằng Demucs, dùng Pyannote Community-1 (gồm exclusive diarization) và MLX Whisper word timestamps để căn lời thoại, rồi giữ tối đa năm mẫu ứng viên mỗi speaker. Điểm mẫu xét thời lượng, VAD, chồng lấn, nhiễu, clipping, transcript, ngôn ngữ và độ dài lời. Timeline phân biệt HIGH, MEDIUM và LOW; MEDIUM cần xác nhận, LOW/overlap cần xem lại. Khóa transcript ứng viên gồm speaker ID và candidate ID để `c00` ở các speaker khác nhau không dùng nhầm transcript.
+- Khi có từ hai mẫu sạch trở lên, bấm **So sánh tối đa 3 mẫu tốt nhất** để tạo preview trong một lượt nạp VoxCPM2, chấm ECAPA theo lô và nhận diện lại tiếng Việt bằng Whisper. Gợi ý kết hợp chất lượng mẫu, độ khớp transcript và cosine; nó chưa được hiệu chuẩn và không đánh giá độ tự nhiên, nên nghe cả mẫu gốc lẫn clone trước khi duyệt. Mẫu có cảnh báo chỉ được thử sau khi xác nhận đã nghe và chấp nhận cảnh báo.
+- Chỉ sau khi xác nhận quyền phù hợp cho các giọng được chọn mới bấm **Tiếp tục tạo video**. VoxCPM2 được load một lần trong tiến trình và nhận cả reference audio lẫn transcript chính xác; cache phân biệt profile, audio mẫu, transcript và câu đích. Preview clone có đối chiếu ECAPA xuyên ngôn ngữ để tham khảo và vẫn cần nghe xác nhận. Ollama được unload sau dịch để giảm áp lực RAM. Bản Việt được căn timestamp, xử lý chồng câu, trộn với nhạc nền đã tách, chuẩn hóa mức âm và ghép video. File mới có hậu tố `.studio-dub.mp4`; video gốc không bị sửa.
+- Nếu chọn **Giọng tổng hợp macOS (không clone)** trước khi xếp job, tất cả câu sẽ dùng chung một giọng máy. Đây là lựa chọn tường minh; lỗi VoxCPM2 không tự chuyển sang giọng này.
+- **Thư viện giọng** thuộc nhóm video trong cùng thư mục. ECAPA chỉ gợi ý độ tương đồng; nó không tự coi speaker ID ở tập khác là cùng người. Ghép profile cần bạn xác nhận. Có thể nghe thử giọng clone, đổi tên nhân vật, thu hồi quyền (xóa mẫu/cache), hoặc mở timeline của video đã hoàn tất để sửa và tạo lại riêng một câu.
+- **Clone một giọng** vẫn còn cho quy trình thủ công cũ: cung cấp một mẫu giọng và transcript. Đây là lựa chọn riêng, không ảnh hưởng chế độ tự động multi-speaker.
+- Với câu dịch quá dài, hãy rút gọn nội dung trong timeline trước khi tiếp tục. Engine không tăng tốc quá 1.5x trong chế độ tự động.
+- MLX-Audio 0.6.8 dùng đồng thời `ref_audio` và `ref_text` trong chế độ voice cloning. Ứng dụng ghi lại hash và xác nhận hai trường đã được truyền vào model; điểm ECAPA chỉ mang tính chẩn đoán và không thay thế việc nghe thử.
+- **Toàn bộ AI**: nhận diện → dịch → xuất; nếu output đã tồn tại, pipeline bỏ qua bước đó. **Xử lý tất cả kết quả** xếp hàng các video đang được lọc.
+- Không tự ghi đè output. Nếu muốn đổi ngôn ngữ/model hoặc xuất lại sau khi sửa, di chuyển/đổi tên file SRT đã dịch và/hoặc file MP4 export cũ trước khi chạy lại bước tương ứng. Luôn giữ bản gốc. Chỉnh SRT không tự cập nhật MP4 đã xuất.
+
+## 5. Thư mục dữ liệu
+
+```text
+~/Downloads/video-downloader/
+├── Series-name-hash/
+│   ├── episode-01.mp4
+│   ├── episode-01.mp4.original.srt
+│   ├── episode-01.mp4.translated.srt
+│   ├── episode-01.mp4.studio-soft.mp4
+│   ├── episode-01.mp4.studio-burn.mp4   # nếu chọn burn
+│   └── episode-01.mp4.studio-dub.mp4    # nếu lồng tiếng Việt
+├── Imported/
+└── .download-state/
+    ├── history.sqlite       # lịch sử và download workspace v0.3
+    ├── studio.sqlite        # queue, checkpoint, voice profiles, consent và engine checks
+    ├── dubbing/jobs/        # intermediate audio và speaker review assets
+    └── voice-library/       # mẫu giọng, preview đã clone
+```
+
+Đặt các tập cùng một series vào cùng thư mục để thư viện profile được dùng làm gợi ý giữa các tập. Mỗi profile vẫn cần người dùng ghép/xác nhận. `open ~/Downloads/video-downloader` để xem video. Khi mở lại, các tác vụ AI dở dang có thể thử lại từ file trung gian còn tồn tại; không tự khởi động. Khi thu hồi profile, mẫu tham chiếu và cache audio theo profile bị xóa. Các video gốc và video đã xuất không bị xóa. Không chạy hai phiên bản cùng một thư mục dữ liệu đồng thời.
+
+## 6. Xử lý lỗi
+
+| Lỗi | Khắc phục |
+|---|---|
+| Chromium executable missing | `npm run setup` hoặc `npx playwright install chromium` |
+| FFmpeg/ffprobe thiếu | `brew install ffmpeg` |
+| MLX Whisper chưa cài | `brew install python@3.12` rồi `npm run setup:ai` |
+| Ollama không kết nối | mở Ollama hoặc `ollama serve` |
+| Ollama HTTP lỗi model | `ollama pull qwen3:8b`, kiểm tra `ollama list`, chọn đúng model local |
+| Demucs chưa cài | chạy `npm run setup:dubbing`; cần macOS và Python 3.9 trở lên |
+| VoxCPM2 chưa cài | `brew install python@3.12` rồi `npm run setup:voxcpm`; cần Apple Silicon |
+| Pyannote / ECAPA chưa cài | `npm run setup:speakers` |
+| Pyannote báo chưa đăng nhập | chấp nhận model terms rồi chạy `hf auth login`; token được đọc từ local Hugging Face cache |
+| Model hiển thị chưa download / chưa inference | `npm run check:ai`; Whisper, Demucs và VoxCPM2 tải model khi lần đầu chạy; READY chỉ sau inference thành công |
+| Không tìm được mẫu speaker sạch | dùng timeline ghép speaker với profile đã duyệt hoặc xử lý video thủ công; không có mẫu 5 giây sạch thì hệ thống không tự clone |
+| Chưa có mẫu giọng | chọn **Giọng Linh**, hoặc nhập file sạch 5–15 giây và lời thoại mẫu chính xác |
+| Không thấy giọng Linh | kiểm tra giọng tiếng Việt trong System Settings → Accessibility → Spoken Content / System Voice |
+| Lồng tiếng báo cue quá dài | rút gọn câu dịch trong SRT để khớp thời lượng cue rồi thử lại |
+| Model trả sai ID / thiếu cue | giảm batch size hoặc đổi model, bấm thử lại |
+| Không có âm thanh/không nhận diện được lời thoại | dùng SRT tự có; không tạo phụ đề giả |
+| FFmpeg soft subtitle thất bại do codec | thử burn-in hoặc chuyển video nguồn sang H.264/AAC MP4 hợp lệ |
+| Burn-in thiếu filter | `ffmpeg -filters | grep subtitles`; dùng bản FFmpeg có libass hoặc chọn soft |
+| File tồn tại | không ghi đè; di chuyển output cũ nếu muốn tạo bản mới |
+| AMBIGUOUS / RESTRICTED | kiểm tra trình phát hợp lệ hoặc phương thức tải chính thức; không vượt DRM/quyền truy cập |
+
+## 7. Kiến trúc, kiểm thử và phạm vi
+
+- `src/adapters`, `browser.js`, `download.js`: engine tải kế thừa v0.3.0.
+- `src/web-service.js`: download manager + hook AI sau khi tải.
+- `src/studio-service.js`: SQLite queue, checkpoint, profile/consent và phục hồi; `src/auto-dub.js`: điều phối Demucs → Pyannote/ECAPA → Whisper/Ollama → review → VoxCPM2 → mux; `src/speakers.js`: mapping, overlap, ECAPA ranking và cache key.
+- `scripts/speaker_pipeline.py`: diarization, chọn mẫu và embedding; `scripts/create_dub_audio.py`: worker VoxCPM2 dùng một model cho mỗi batch job, cue cache, time-fit và crossfade; `src/ai-health.js`: phân biệt package, model cache, runtime và inference đã chạy.
+- `src/web-server.js`: HTTP localhost, kiểm tra Host + token cho POST, range streaming video; `web/`: Web UI và AI Studio.
+- `npm test`: unit/integration với AI worker giả và FFmpeg thật; Python helpers: `npm run test:python`; real Qwen, Demucs, Whisper, ECAPA và FFmpeg với fixture tổng hợp: `npm run test:ai-local`; VoxCPM2 zero-shot riêng: `npm run test:voxcpm`; browser tests: `VDL_BROWSER_TEST=1 npm test`.
+- Bản này **giữ Node HTTP + HTML/CSS/JS**; Node quản lý hàng đợi, Python child process chạy inference local. Cập nhật tiến độ qua polling; không có SSE. Cả lồng tiếng thủ công một giọng và chế độ automatic multi-speaker đều có sẵn.
+- `docs/MULTI-SPEAKER-DUBBING.md` ghi rõ kiến trúc, migration, model lifecycle, quyền và giới hạn. `docs/BENCHMARKS.md` ghi kết quả đã đo riêng cho Qwen, Demucs, Whisper, ECAPA, VoxCPM2 zero-shot và FFmpeg trên M3.
+- Kiểm thử trên episode được phép xử lý: Pyannote exclusive trả 3 speaker/138 turns; Whisper tạo 548 word timestamps, căn trực tiếp 78 câu và tinh chỉnh thêm 20 câu theo mốc lân cận. Trong 137 câu, 54 HIGH, 57 MEDIUM và 26 LOW; số này là phân loại độ tin cậy, chưa phải accuracy đối chiếu nhãn người. Giao diện hiện có 15 mẫu tham chiếu để duyệt và so sánh theo lô. VoxCPM2 đã tạo đoạn MP4 thử 4,5 giây với hai profile, hai câu tiếng Việt và nhạc nền; FFprobe xác nhận H.264/AAC, Chromium giải mã hết video, và Whisper nhận ra lời thoại. Batch thử ba mẫu `SPEAKER_00` đã chạy inference thực tế; kết quả tốt nhất ECAPA 0.268, thấp hơn mức trước 0.289, nên clone likeness chưa được xác nhận. Đây chưa phải bản lồng tiếng toàn tập; 83 câu MEDIUM/LOW vẫn cần review. Xem kết quả đo tại `docs/BENCHMARKS.md`.
+- Chỉ xử lý nội dung hợp pháp mà bạn có quyền sử dụng. Không vượt xác thực/DRM, không cung cấp bảo đảm model bỏ qua mọi giới hạn nội dung.
+
+Tham chiếu tích hợp: https://github.com/ml-explore/mlx-examples/tree/main/whisper ; https://docs.ollama.com/api/chat ; https://huggingface.co/mlx-community/whisper-small-mlx

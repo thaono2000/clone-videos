@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createService } from '../src/web-service.js';
+import { createWebServer } from '../src/web-server.js';
+import { Restricted } from '../src/core.js';
+const tick=ms=>new Promise(r=>setTimeout(r,ms));
+async function waitFor(service,phase){for(let i=0;i<150;i++){const s=service.snapshot();if(phase.includes(s.phase))return s;await tick(20);}throw Error('timeout');}
+const fakeBrowser=async()=>({openBrowser:async()=>({browser:{close:async()=>{}},context:{}}),discover:async()=>({title:'Example',episodes:[1,2,3].map(number=>({number,url:`https://example.test/episode/${number}`}))}),capture:async(_,url)=>url+'.mp4'});
+const fakeDownload=async(url,file,progress)=>{progress('00:00:02.000');mkdirSync(dirname(file),{recursive:true});writeFileSync(file,'fixture');};
+test('web API: local UI assets, token guard, analyze, selected downloads, history, skip',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'vdl-web-'));const service=createService(root,{browser:fakeBrowser,download:fakeDownload,checkTools:()=>{}});const {server}=createWebServer({root,service});await new Promise(r=>server.listen(0,'127.0.0.1',r));const base=`http://127.0.0.1:${server.address().port}`;
+ try {const html=await (await fetch(base)).text();assert.match(html,/Tải video/);assert.equal((await fetch(base+'/app.js')).status,200);const token=(await (await fetch(base+'/api/session')).json()).token;const post=(p,data,t=token)=>fetch(base+'/api/'+p,{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':t},body:JSON.stringify(data)});assert.equal((await post('analyze',{url:'https://example.test',authorized:true},'bad')).status,403);assert.equal((await post('analyze',{url:'https://example.test'})).status,400);let r=await post('analyze',{url:'https://example.test',authorized:true});assert.equal(r.status,200);assert.equal((await r.json()).plan.episodes.length,3);assert.equal((await post('start',{authorized:true,episodes:[99]})).status,400);assert.equal((await post('start',{authorized:true,episodes:[1,3]})).status,202);let s=await waitFor(service,['finished']);assert.deepEqual(s.jobs.map(j=>j.status),['done','done']);assert.equal((await (await fetch(base+'/api/history')).json()).length,2);await post('start',{authorized:true,episodes:[1,3]});s=await waitFor(service,['finished']);assert.deepEqual(s.jobs.map(j=>j.status),['skipped','skipped']);}
+ finally{server.closeAllConnections();await new Promise(r=>server.close(r));await service.close();rmSync(root,{recursive:true,force:true});}
+});
+test('web queue: restriction stops remaining episodes',async()=>{const root=mkdtempSync(join(tmpdir(),'vdl-block-'));const s=createService(root,{browser:fakeBrowser,download:async()=>{throw new Restricted('403');},checkTools:()=>{}});try{await s.analyze({url:'https://example.test',authorized:true});s.start({authorized:true,episodes:[1,2,3],concurrency:1});const done=await waitFor(s,['blocked']);assert.deepEqual(done.jobs.map(j=>j.status),['blocked','pending','pending']);}finally{await s.close();rmSync(root,{recursive:true,force:true});}});
+test('web queue: stop allows active download to finish, does not start another',async()=>{const root=mkdtempSync(join(tmpdir(),'vdl-stop-'));const s=createService(root,{browser:fakeBrowser,download:async(...args)=>{await tick(100);await fakeDownload(...args);},checkTools:()=>{}});try{await s.analyze({url:'https://example.test',authorized:true});s.start({authorized:true,episodes:[1,2,3],concurrency:1});await tick(20);s.stopQueue();const done=await waitFor(s,['stopped']);assert.deepEqual(done.jobs.map(j=>j.status),['done','pending','pending']);}finally{await s.close();rmSync(root,{recursive:true,force:true});}});
+
+test('web service downloads real HLS and stores validated MP4', {timeout:30000}, async()=>{
+ const {spawnSync}=await import('node:child_process');const {createServer}=await import('node:http');const {readFileSync,existsSync}=await import('node:fs');const {basename}=await import('node:path');
+ const root=mkdtempSync(join(tmpdir(),'vdl-real-web-'));const media=join(root,'fixture');mkdirSync(media);const proc=spawnSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=10','-t','2','-c:v','libx264','-g','10','-f','hls','-hls_time','1','-hls_list_size','0',join(media,'index.m3u8')]);assert.equal(proc.status,0,proc.stderr?.toString());
+ const server=createServer((req,res)=>{try{res.end(readFileSync(join(media,basename(req.url))));}catch{res.writeHead(404);res.end();}});await new Promise(r=>server.listen(0,'127.0.0.1',r));const s=createService(join(root,'output'));
+ try{await s.analyze({url:`http://127.0.0.1:${server.address().port}/index.m3u8`,authorized:true});s.start({authorized:true,episodes:[1]});const result=await waitFor(s,['finished','error']);assert.equal(result.jobs[0].status,'done',JSON.stringify(result));assert.ok(existsSync(result.jobs[0].file));assert.equal(s.list()[0].status,'done');}finally{server.closeAllConnections();await new Promise(r=>server.close(r));await s.close();rmSync(root,{recursive:true,force:true});}
+});

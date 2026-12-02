@@ -1,0 +1,372 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile, unlink, link, rename, copyFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { parseSrt, toSrt, translateCues, ollamaRequest, unloadOllama } from './subtitles.js';
+import { alignCuesToSpeech, alignCuesToWords, applySpeakerEmbeddingEvidence, mapCuesToSpeakers, rankProfileMatches, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges } from './speakers.js';
+import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
+
+const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const trimText = text => String(text || '').trim();
+export function referenceCandidateTranscript(transcripts, speakerId, candidate) {
+  return transcripts.get(candidate.candidate_key || `${speakerId}:${candidate.candidate_id}`) || transcripts.get(candidate.candidate_id) || {};
+}
+
+export function scoreReferenceTranscript(candidate, transcript, expectedLanguage) {
+  const text = trimText(transcript?.transcript);
+  const language = String(transcript?.language || expectedLanguage || '').toLowerCase();
+  const han = (text.match(/\p{Script=Han}/gu) || []).length;
+  const latinWords = (text.match(/[\p{Script=Latin}\p{N}]+/gu) || []).length;
+  const units = expectedLanguage === 'zh' ? han : latinWords || (text.match(/[\p{L}\p{N}]+/gu) || []).length;
+  const speechSeconds = Number(candidate.speech_seconds) || 0;
+  const asrSeconds = Number(transcript?.speech_seconds) || 0;
+  const rate = units / Math.max(speechSeconds, 0.25);
+  const lower = expectedLanguage === 'zh' ? 1.2 : 0.55;
+  const upper = expectedLanguage === 'zh' ? 8.5 : 4.2;
+  const rateScore = units < 6 ? 0 : Math.max(0, Math.min(1, 1 - Math.max(0, lower - rate, rate - upper) / upper));
+  const coverage = asrSeconds > 0 && speechSeconds > 0 ? asrSeconds / speechSeconds : 0;
+  const coverageScore = coverage >= 0.35 && coverage <= 1.35 ? 1 : Math.max(0, 1 - Math.min(Math.abs(coverage - 0.75), 1.2) / 1.2);
+  const expected = expectedLanguage === 'auto' ? '' : expectedLanguage;
+  const languageMatches = !expected || language === expected || (expected === 'zh' && ['zh', 'zh-cn', 'zh-tw'].includes(language));
+  const score = Math.round(100 * (0.55 * rateScore + 0.3 * coverageScore + 0.15 * (languageMatches ? 1 : 0)));
+  const issues = [];
+  if (units < 6) issues.push('transcript_too_short');
+  if (!languageMatches) issues.push('transcript_language_mismatch');
+  if (speechSeconds >= 4 && (coverage < 0.3 || coverage > 1.5)) issues.push('transcript_duration_mismatch');
+  if (rate < lower * 0.5 || rate > upper * 1.5) issues.push('transcript_rate_mismatch');
+  return { score, issues, language, transcript: text, speech_seconds: speechSeconds, transcript_speech_seconds: asrSeconds, units_per_speech_second: Number(rate.toFixed(3)) };
+}
+
+async function transcribeCandidates(candidates, workDir, opts, { signal } = {}) {
+  const items = candidates.filter(candidate => candidate?.path).map(candidate => {
+    const stats = statSync(candidate.path);
+    const candidateKey = candidate.candidate_key || `${candidate.speaker_id || 'SPEAKER_UNKNOWN'}:${candidate.candidate_id || candidate.path}`;
+    return { candidate_id: candidate.candidate_id, candidate_key: candidateKey, path: candidate.path, size: stats.size, mtimeMs: stats.mtimeMs };
+  });
+  if (!items.length) return new Map();
+  const input = resolve(workDir, 'reference-candidates.json');
+  const output = resolve(workDir, 'reference-candidate-transcripts.json');
+  const cachePath = resolve(workDir, 'reference-candidate-transcripts-cache.json');
+  const cacheKey = JSON.stringify({ model: opts.whisperModel, language: opts.source, items: items.map(({ candidate_key, path, size, mtimeMs }) => ({ candidate_key, path, size, mtimeMs })) });
+  if (existsSync(cachePath)) {
+    try { const cached = JSON.parse(await readFile(cachePath, 'utf8')); if (cached.cacheKey === cacheKey) return new Map((cached.results || []).map(item => [item.candidate_key || item.candidate_id, item])); } catch {}
+  }
+  await atomicText(input, JSON.stringify({ items: items.map(({ candidate_id, candidate_key, path }) => ({ candidate_id, candidate_key, path })) }), { replace: true });
+  await run(pythonPath(), [resolve(project, 'scripts/transcribe_candidates.py'), input, output, '--model', opts.whisperModel, '--language', opts.source], { signal, timeout: 6 * 3600000 });
+  const result = JSON.parse(await readFile(output, 'utf8'));
+  await atomicText(cachePath, JSON.stringify({ cacheKey, results: result.results || [] }), { replace: true });
+  return new Map((result.results || []).map(item => [item.candidate_key || item.candidate_id, item]));
+}
+
+export async function prepareAutomaticDub(file, originalSubtitle, translatedSubtitle, opts, { signal, progress = () => {}, workDir, profiles = [] } = {}) {
+  if (opts.target !== 'vi') throw Error('Lồng tiếng tự động hiện yêu cầu tiếng Việt làm ngôn ngữ đích.');
+  await mkdir(workDir, { recursive: true });
+  const duration = (await probe(file, signal)).duration;
+  const completeAudio = async path => {
+    if (!existsSync(path)) return false;
+    try { const audio = await probe(path, signal); return audio.audio && audio.duration > 0 && Math.abs(audio.duration - duration) <= Math.max(1, duration * 0.01); }
+    catch { return false; }
+  };
+  const sourceAudio = resolve(workDir, 'source.wav');
+  if (!await completeAudio(sourceAudio)) {
+    await unlink(sourceAudio).catch(() => {});
+    progress(3, 'Tách âm thanh video');
+    await run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', file, '-map', '0:a:0', '-vn', '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', sourceAudio], { signal });
+  }
+  const stemDir = resolve(workDir, 'stems');
+  const vocalsAudio = resolve(stemDir, 'htdemucs', 'source', 'vocals.wav');
+  const backgroundAudio = resolve(stemDir, 'htdemucs', 'source', 'no_vocals.wav');
+  if (!await completeAudio(vocalsAudio) || !await completeAudio(backgroundAudio)) {
+    await rm(stemDir, { recursive: true, force: true });
+    progress(8, 'Demucs đang tách lời thoại và nhạc nền');
+    const mps = process.env.STUDIO_DEMUCS_DEVICE ? process.env.STUDIO_DEMUCS_DEVICE === 'mps' : spawnSync(dubbingPythonPath(), ['-c', 'import torch; raise SystemExit(0 if torch.backends.mps.is_available() else 1)'], { stdio: 'ignore', timeout: 10000 }).status === 0;
+    const args = ['-m', 'demucs', '--two-stems', 'vocals', '--device', mps ? 'mps' : 'cpu', '--name', 'htdemucs', '--out', stemDir, sourceAudio];
+    try { await run(dubbingPythonPath(), args, { signal, timeout: 6 * 3600000 }); }
+    catch (error) {
+      if (!mps || signal?.aborted) throw error;
+      await rm(stemDir, { recursive: true, force: true });
+      await run(dubbingPythonPath(), ['-m', 'demucs', '--two-stems', 'vocals', '--device', 'cpu', '--name', 'htdemucs', '--out', stemDir, sourceAudio], { signal, timeout: 6 * 3600000 });
+    }
+  }
+  if (!existsSync(vocalsAudio) || !existsSync(backgroundAudio)) throw Error('Demucs không tạo đủ track lời thoại và nhạc nền.');
+
+  progress(18, 'Pyannote đang phân biệt người nói trên audio gốc');
+  const analysisPath = resolve(workDir, 'speakers-source-audio.json');
+  if (!existsSync(analysisPath)) await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), sourceAudio, vocalsAudio, resolve(workDir, 'speaker-assets'), analysisPath], { signal, timeout: 6 * 3600000 });
+  const analysis = JSON.parse(await readFile(analysisPath, 'utf8'));
+  const verifiedEngines = ['demucs'];
+  if (analysis.pyannote_verified) verifiedEngines.push('pyannote');
+  if (analysis.speechbrain_verified) verifiedEngines.push('speechbrain');
+  progress(35, 'Đang nhận diện lời thoại và tạo transcript mẫu giọng');
+  let sourceCues;
+  if (existsSync(originalSubtitle)) sourceCues = parseSrt(await readFile(originalSubtitle, 'utf8'));
+  else {
+    await transcribe(sourceAudio, originalSubtitle, opts, { signal, progress: p => progress(35 + Math.round(p * 0.18), 'MLX Whisper đang nhận diện lời thoại') });
+    sourceCues = parseSrt(await readFile(originalSubtitle, 'utf8'));
+    verifiedEngines.push('mlx-whisper');
+  }
+  const sourceOrder = sourceCues.map((sourceCue, index) => ({ sourceCue, index })).sort((a, b) => a.sourceCue.start - b.sourceCue.start || a.sourceCue.end - b.sourceCue.end || a.index - b.index);
+  sourceCues = sourceOrder.map(item => item.sourceCue);
+  const referenceCandidates = (analysis.speakers || []).flatMap(speaker => {
+    if (!Array.isArray(speaker.candidates) || !speaker.candidates.length) {
+      if (!speaker.reference) return [];
+      speaker.candidates = [{ ...speaker.reference, candidate_id: speaker.reference.candidate_id || 'c00' }];
+    }
+    return speaker.candidates.map(candidate => ({
+      ...candidate,
+      speaker_id: speaker.speaker_id,
+      candidate_key: `${speaker.speaker_id}:${candidate.candidate_id}`,
+    }));
+  });
+  const candidateTranscripts = await transcribeCandidates(referenceCandidates, workDir, opts, { signal });
+  if (referenceCandidates.length) verifiedEngines.push('mlx-whisper');
+  for (const speaker of analysis.speakers || []) {
+    if (speaker.candidates?.length) {
+      const evaluated = speaker.candidates.map(candidate => {
+        const transcript = referenceCandidateTranscript(candidateTranscripts, speaker.speaker_id, candidate);
+        const quality = scoreReferenceTranscript(candidate, transcript, opts.source);
+        const audioIssues = candidate.audio_issues || candidate.issues || [];
+        const issues = [...new Set([...audioIssues, ...quality.issues, ...referenceTranscriptIssues(quality.transcript)])];
+        const audioScore = Number(candidate.audio_score ?? candidate.score) || 0;
+        return { ...candidate, audio_score: audioScore, transcript_score: quality.score, score: Math.round(0.65 * audioScore + 0.35 * quality.score), transcript: quality.transcript, language: quality.language, transcript_speech_seconds: quality.transcript_speech_seconds, units_per_speech_second: quality.units_per_speech_second, issues };
+      }).sort((a, b) => (Number(a.issues.length === 0) - Number(b.issues.length === 0)) || a.score - b.score).reverse();
+      speaker.candidates = evaluated;
+      speaker.reference = evaluated.find(candidate => !candidate.issues.length) || evaluated[0];
+      speaker.embedding = speaker.reference.embedding || speaker.embedding || null;
+      await atomicText(analysisPath, JSON.stringify(analysis), { replace: true });
+    }
+    speaker.matches = rankProfileMatches(speaker.embedding, profiles).slice(0, 3);
+  }
+  let translated;
+  if (existsSync(translatedSubtitle)) {
+    const stored = parseSrt(await readFile(translatedSubtitle, 'utf8'));
+    if (stored.length !== sourceCues.length) throw Error('SRT gốc và SRT tiếng Việt khác số câu; mở timeline để chỉnh trước khi lồng tiếng.');
+    translated = sourceOrder.map(item => stored[item.index]);
+  } else {
+    progress(58, 'Ollama đang dịch gọn theo thời lượng từng câu');
+    translated = await translateCues(sourceCues, { model: opts.model, source: opts.source, target: 'vi', batchSize: opts.batchSize, request: ollamaRequest, signal, fitDurations: true, after: () => unloadOllama(opts.model) });
+    await atomicText(translatedSubtitle, toSrt(translated));
+    verifiedEngines.push('ollama');
+  }
+  const chronological = sourceCues.map((sourceCue, index) => ({ sourceCue, translatedCue: translated[index], index })).sort((a, b) => a.sourceCue.start - b.sourceCue.start || a.sourceCue.end - b.sourceCue.end || a.index - b.index);
+  sourceCues = chronological.map(item => item.sourceCue);
+  translated = chronological.map(item => item.translatedCue);
+  let speechSegments = [];
+  let speechWords = [];
+  const sourceAsrPath = resolve(workDir, 'source-asr-word-chunks.json');
+  const exclusiveTurns = analysis.exclusive_turns || [];
+  const threshold = speakerConfidenceThresholds();
+  if (mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns }).some(cue => cue.speakerConfidenceStatus !== 'HIGH_CONFIDENCE')) {
+    let hasWordTimes = false;
+    if (existsSync(sourceAsrPath)) {
+      try { hasWordTimes = (JSON.parse(await readFile(sourceAsrPath, 'utf8')).words || []).length > 0; } catch {}
+    }
+    if (!hasWordTimes) {
+      progress(52, 'MLX Whisper đang căn chỉnh lời thoại với âm thanh gốc');
+      await run(pythonPath(), [resolve(project, 'scripts/transcribe_chunks.py'), sourceAudio, sourceAsrPath, '--model', opts.whisperModel, '--language', opts.source], { signal, timeout: 6 * 3600000 });
+    }
+    const speechData = JSON.parse(await readFile(sourceAsrPath, 'utf8'));
+    speechSegments = speechData.segments || [];
+    speechWords = speechData.words || speechSegments.flatMap(segment => segment.words || []);
+    if (!verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
+  }
+  const originalMapping = mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns });
+  const alignedSourceCues = speechWords.length ? alignCuesToWords(sourceCues, { ...speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
+  const alignedMapping = mapCuesToSpeakers(alignedSourceCues, analysis.turns || [], { exclusiveTurns });
+  const mapped = alignedMapping.map((cue, index) => {
+    const original = originalMapping[index];
+    return original.speakerConfidenceStatus === 'HIGH_CONFIDENCE' && (!cue.alignment || cue.speakerId === original.speakerId)
+      ? { ...cue, ...original, alignment: cue.alignment || original.alignment }
+      : cue;
+  });
+  const pending = mapped.map((cue, index) => cue.speakerConfidenceStatus !== 'HIGH_CONFIDENCE' && !cue.overlap && (cue.end - cue.start) >= 0.8 ? index : null).filter(Number.isInteger);
+  if (pending.length && speechSegments.length && (analysis.speakers || []).filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length).length > 1) {
+    const manifestPath = resolve(workDir, 'speaker-candidates.json'), embeddingPath = resolve(workDir, 'speaker-candidate-embeddings.json');
+    const spans = pending.map(index => ({ start: Math.max(0, mapped[index].start - 0.15), end: Math.min(duration, mapped[index].end + 0.15) }));
+    await atomicText(manifestPath, JSON.stringify({ segments: spans }), { replace: true });
+    await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'embed-segments', vocalsAudio, manifestPath, embeddingPath], { signal, timeout: 6 * 3600000 });
+    const vectors = JSON.parse(await readFile(embeddingPath, 'utf8')).embeddings || [];
+    const speakerReferences = analysis.speakers.filter(speaker => Array.isArray(speaker.embedding) && speaker.embedding.length).map(speaker => ({ id: speaker.speaker_id, embedding: speaker.embedding }));
+    for (const [position, index] of pending.entries()) {
+      const matches = rankProfileMatches(vectors[position], speakerReferences);
+      mapped[index] = applySpeakerEmbeddingEvidence(mapped[index], matches, { thresholds: threshold });
+    }
+    if (!verifiedEngines.includes('speechbrain')) verifiedEngines.push('speechbrain');
+  }
+  const cues = mapped.flatMap((cue, index) => splitCueAtSpeakerChanges({ ...cue, sourceText: sourceCues[index].text, text: translated[index].text }, analysis.turns || [], exclusiveTurns))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  if (cues.some(cue => cue.alignment?.level === 'word' || cue.translationSplit)) await atomicText(translatedSubtitle, toSrt(cues), { replace: true });
+  const report = {
+    high: cues.filter(cue => cue.speakerConfidenceStatus === 'HIGH_CONFIDENCE').length,
+    medium: cues.filter(cue => cue.speakerConfidenceStatus === 'MEDIUM_CONFIDENCE').length,
+    low: cues.filter(cue => cue.speakerConfidenceStatus === 'LOW_CONFIDENCE').length,
+    split: cues.filter(cue => cue.translationSplit).length,
+    exclusiveDiarization: Boolean(analysis.exclusive_diarization_verified),
+    wordTimestamps: speechWords.length,
+    thresholds: threshold,
+  };
+  const result = { stage: 'needs_review', workDir, sourceAudio, vocalsAudio, backgroundAudio, duration, diarizationDevice: analysis.diarization_device, embeddingDevice: analysis.embedding_device, exclusiveTurns, verifiedEngines, alignmentReport: report, turns: analysis.turns || [], speakers: analysis.speakers || [], cues, sourceSubtitle: originalSubtitle, translatedSubtitle };
+  progress(100, `Phân tích xong · ${report.high} câu tự ghép · ${report.medium} câu cần xác nhận · ${report.low} câu cần review`);
+  return result;
+}
+
+export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false } = {}) {
+  if (!checkpoint || !Array.isArray(checkpoint.cues) || !checkpoint.cues.length) throw Error('Không có timeline lồng tiếng đã phân tích.');
+  const clone = opts.tts !== 'linh';
+  const profiles = {};
+  for (const cue of checkpoint.cues) {
+    if (!cue.speakerId) throw Error(`Câu ${cue.start.toFixed(2)} giây chưa xác định được speaker; chỉnh timeline trước khi lồng tiếng.`);
+    const confidenceStatus = cue.speakerConfidenceStatus || ((cue.overlap || (Number(cue.confidence) || 0) < 0.35) ? 'LOW_CONFIDENCE' : (Number(cue.confidence) || 0) >= 0.82 ? 'HIGH_CONFIDENCE' : 'MEDIUM_CONFIDENCE');
+    if (!['HIGH_CONFIDENCE', 'MANUALLY_CONFIRMED'].includes(confidenceStatus) && cue.speakerConfirmed !== true) throw Error(`Câu ${cue.start.toFixed(2)} giây có ánh xạ ${confidenceStatus}; hãy xác nhận đề xuất hoặc gán speaker thủ công trước khi lồng tiếng.`);
+    if (!clone) continue;
+    const profile = assignments[cue.speakerId];
+    if (!profile?.id || !profile.referenceAudio || !trimText(profile.referenceText)) throw Error(`Speaker ${cue.speakerId} chưa có voice profile đã duyệt.`);
+    profiles[cue.speakerId] = { id: profile.id, referenceAudio: profile.referenceAudio, referenceText: profile.referenceText };
+  }
+  const workDir = checkpoint.workDir;
+  if (!existsSync(checkpoint.backgroundAudio)) throw Error('Không tìm thấy track nhạc nền đã checkpoint; thử lại tác vụ để phân tích lại.');
+  const preservedBackground = resolve(workDir, 'background.wav');
+  if (checkpoint.backgroundAudio !== preservedBackground && !existsSync(preservedBackground)) await copyFile(checkpoint.backgroundAudio, preservedBackground);
+  checkpoint.backgroundAudio = preservedBackground;
+  await mkdir(cacheDir, { recursive: true });
+  const manifest = resolve(workDir, 'multispeaker.json'), voiceTrack = resolve(workDir, 'voice.wav'), voiceMetrics = `${voiceTrack}.metrics.json`;
+  const temp = `${output}.${randomUUID()}.part.mp4`;
+  await writeFile(manifest, JSON.stringify({ duration: checkpoint.duration, cues: checkpoint.cues, profiles, cacheDir, metricsPath: voiceMetrics }));
+  try {
+    const voiceStarted = performance.now();
+    progress(5, clone ? 'VoxCPM2 đang tạo giọng theo từng speaker' : 'Đang tạo giọng tổng hợp local (không clone)');
+    await run(clone ? voicePythonPath() : dubbingPythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, voiceTrack, clone ? 'voxcpm2-multi' : 'linh'], { signal, timeout: 6 * 3600000, progress: p => progress(Math.min(70, 5 + Math.round(p)), clone ? 'VoxCPM2 đang tạo lời thoại' : 'Giọng tổng hợp local đang đọc lời thoại') });
+    const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
+    if (clone && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
+    const renderStarted = performance.now();
+    progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
+    const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
+    await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });
+    const result = await probe(temp, signal);
+    if (!result.video || !result.audio || result.duration <= 0) throw Error('File lồng tiếng không hợp lệ.');
+    checkpoint.benchmark = {
+      engine: clone ? 'VoxCPM2 multi-speaker voice cloning' : 'macOS say synthetic voice (not cloned)',
+      voice: voiceMetricsData,
+      voiceStageElapsedSeconds: Number(((renderStarted - voiceStarted) / 1000).toFixed(2)),
+      renderElapsedSeconds: Number(((performance.now() - renderStarted) / 1000).toFixed(2)),
+      outputDurationSeconds: result.duration,
+      videoStreamCopied: true,
+      backgroundAudioPreserved: true,
+      measuredAt: new Date().toISOString(),
+    };
+    signal?.throwIfAborted();
+    if (replace) await rename(temp, output); else await link(temp, output);
+    await unlink(voiceTrack).catch(() => {});
+    if (checkpoint.sourceAudio) await unlink(checkpoint.sourceAudio).catch(() => {});
+    await rm(resolve(workDir, 'stems'), { recursive: true, force: true });
+    progress(100, clone ? 'Đã tạo bản lồng tiếng clone nhiều speaker' : 'Đã tạo video với giọng tổng hợp local (không clone)');
+  } finally { await unlink(temp).catch(() => {}); await unlink(manifest).catch(() => {}); }
+}
+
+export async function previewAutomaticVoice(profile, text, output, { signal, cacheDir } = {}) {
+  const phrase = trimText(text);
+  if (!profile?.id || !profile.referenceAudio || !trimText(profile.referenceText) || !phrase) throw Error('Thiếu voice profile đã duyệt hoặc câu nghe thử.');
+  const folder = dirname(output);
+  await mkdir(folder, { recursive: true });
+  const manifest = resolve(folder, `${randomUUID()}.json`);
+  const duration = 12;
+  await writeFile(manifest, JSON.stringify({
+    duration,
+    cues: [{ start: 0, end: duration, text: phrase, speakerId: profile.id }],
+    profiles: { [profile.id]: { id: profile.id, referenceAudio: profile.referenceAudio, referenceText: profile.referenceText } },
+    cacheDir,
+  }));
+  try {
+    await run(voicePythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, output, 'voxcpm2-multi'], { signal, timeout: 6 * 3600000 });
+    const metricsPath = `${output}.metrics.json`;
+    const verificationPath = `${output}.verification.json`;
+    await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'compare-voices', profile.referenceAudio, output, verificationPath], { signal, timeout: 6 * 3600000 });
+    return {
+      metrics: JSON.parse(await readFile(metricsPath, 'utf8')),
+      verification: JSON.parse(await readFile(verificationPath, 'utf8')),
+    };
+  } finally {
+    await unlink(manifest).catch(() => {});
+  }
+}
+
+function normalizedSpeechText(value) {
+  return String(value || '').normalize('NFC').toLocaleLowerCase('vi').replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function transcriptSimilarity(expected, recognized) {
+  const left = normalizedSpeechText(expected), right = normalizedSpeechText(recognized);
+  if (!left || !right) return 0;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j++) current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
+    previous = current;
+  }
+  return Math.round(100 * Math.max(0, 1 - previous[right.length] / Math.max(left.length, right.length)));
+}
+
+/** Generate and score several reference candidates in one VoxCPM2 worker/model load. */
+export async function previewAutomaticVoiceCandidates(candidates, text, { signal, cacheDir } = {}) {
+  const phrase = trimText(text);
+  if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 5 || !phrase) throw Error('Chọn từ 1 đến 5 mẫu giọng và nhập câu thử tiếng Việt.');
+  for (const candidate of candidates) if (!candidate?.id || !candidate.referenceAudio || !trimText(candidate.referenceText) || !candidate.output) throw Error('Một mẫu ứng viên thiếu audio, transcript hoặc file preview.');
+
+  const folder = dirname(candidates[0].output);
+  await mkdir(folder, { recursive: true });
+  const token = randomUUID();
+  const manifest = resolve(folder, `${token}.json`), batchAudio = resolve(folder, `${token}.batch.wav`);
+  const metricsPath = `${batchAudio}.metrics.json`;
+  const verificationManifest = resolve(folder, `${token}.verification.json`), verificationOutput = resolve(folder, `${token}.verification-result.json`);
+  const transcriptManifest = resolve(folder, `${token}.transcripts.json`), transcriptOutput = resolve(folder, `${token}.transcripts-result.json`);
+  const slotSeconds = 12;
+  const profiles = Object.fromEntries(candidates.map(candidate => [candidate.id, {
+    id: candidate.id, referenceAudio: candidate.referenceAudio, referenceText: trimText(candidate.referenceText),
+  }]));
+  const cues = candidates.map((candidate, index) => ({
+    start: index * slotSeconds, end: (index + 1) * slotSeconds, text: phrase, speakerId: candidate.id,
+  }));
+
+  try {
+    await writeFile(manifest, JSON.stringify({ duration: candidates.length * slotSeconds, cues, profiles, cacheDir, metricsPath }));
+    await run(voicePythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, batchAudio, 'voxcpm2-multi'], { signal, timeout: 6 * 3600000 });
+    for (const [index, candidate] of candidates.entries()) {
+      await run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-ss', String(index * slotSeconds), '-i', batchAudio, '-t', String(slotSeconds), '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', candidate.output], { signal, timeout: 60000 });
+    }
+
+    const pairs = candidates.map(candidate => ({ id: candidate.id, reference: candidate.referenceAudio, clone: candidate.output }));
+    await writeFile(verificationManifest, JSON.stringify({ pairs }));
+    await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'compare-voices-batch', verificationManifest, verificationOutput], { signal, timeout: 6 * 3600000 });
+    const verification = new Map((JSON.parse(await readFile(verificationOutput, 'utf8')).results || []).map(item => [item.id, item]));
+
+    await writeFile(transcriptManifest, JSON.stringify({ items: candidates.map(candidate => ({ candidate_id: candidate.id, candidate_key: candidate.id, path: candidate.output })) }));
+    await run(pythonPath(), [resolve(project, 'scripts/transcribe_candidates.py'), transcriptManifest, transcriptOutput, '--model', 'mlx-community/whisper-small-mlx', '--language', 'vi'], { signal, timeout: 6 * 3600000 });
+    const transcripts = new Map((JSON.parse(await readFile(transcriptOutput, 'utf8')).results || []).map(item => [item.candidate_key || item.candidate_id, item]));
+    const metrics = JSON.parse(await readFile(metricsPath, 'utf8'));
+    const results = candidates.map(candidate => {
+      const voiceCheck = verification.get(candidate.id) || null;
+      const recognized = transcripts.get(candidate.id) || {};
+      const referenceAudit = metrics.speaker_references?.find(item => item.profile_id === candidate.id) || null;
+      const intelligibility = transcriptSimilarity(phrase, recognized.transcript);
+      const likeness = Number.isFinite(voiceCheck?.cosine_similarity) ? Math.max(0, Math.min(1, (voiceCheck.cosine_similarity + 1) / 2)) * 100 : null;
+      const quality = Math.max(0, Math.min(100, Number(candidate.quality) || 0));
+      const score = likeness == null
+        ? 0.44 * quality + 0.56 * intelligibility
+        : 0.35 * quality + 0.45 * intelligibility + 0.20 * likeness;
+      return {
+        id: candidate.id, candidateId: candidate.candidateId, output: candidate.output,
+        verification: voiceCheck, recognizedText: recognized.transcript || '', intelligibilityPercent: intelligibility,
+        referenceQuality: quality, diagnosticScore: Math.round(score * 10) / 10, referenceAudit,
+      };
+    }).sort((a, b) => b.diagnosticScore - a.diagnosticScore || (Number(b.verification?.cosine_similarity) || -1) - (Number(a.verification?.cosine_similarity) || -1));
+    return {
+      results, metrics,
+      recommendationId: results[0]?.id || null,
+      rankingNote: 'Xếp hạng chẩn đoán kết hợp chất lượng mẫu, độ khớp transcript Whisper tiếng Việt và ECAPA. Điểm chưa được hiệu chuẩn; cần nghe mẫu gốc và bản clone để quyết định độ tự nhiên và giống giọng.',
+    };
+  } finally {
+    for (const path of [manifest, batchAudio, metricsPath, verificationManifest, verificationOutput, transcriptManifest, transcriptOutput]) await unlink(path).catch(() => {});
+  }
+}

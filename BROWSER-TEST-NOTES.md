@@ -1,0 +1,3 @@
+# Browser test notes v1.0
+
+Default `npm test` skips optional browser tests. On Linux, with `VDL_BROWSER_TEST=1 VDL_CHROMIUM_PATH=/usr/bin/chromium node --test --test-name-pattern='Chromium offline' test/browser.test.js`, both offline DOM and Web UI navigation/API-payload tests passed. The offline UI uses mock fetch responses; real localhost HTTP endpoints are tested separately with Node fetch. The network navigation test was not executed in this release (v0.3 environment blocked navigation). Actual site compatibility is not verified. AI inference is mocked in tests; native MLX requires Apple Silicon and Ollama needs downloaded model weights. Real FFmpeg soft/burn export and download tests pass on synthetic media.
