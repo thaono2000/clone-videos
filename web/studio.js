@@ -326,7 +326,12 @@ async function openSpeakerReview(jobId) {
     } else benchmark.hidden = true;
     const alignment = review.alignmentReport || {};
     const counts = review.cues.reduce((summary, cue) => { const status = cue.speakerConfidenceStatus || 'LOW_CONFIDENCE'; summary[status] = (summary[status] || 0) + 1; return summary; }, {});
-    $('speakerAlignmentSummary').textContent = `Whisper ${alignment.wordTimestamps || 0} mốc từ · ${alignment.wordAlignedCues || 0} câu căn trực tiếp · ${alignment.neighborOffsetCues || 0} câu căn theo mốc lân cận · ${alignment.unalignedWordCues || 0} câu giữ thời gian hiện có · Pyannote exclusive: ${alignment.exclusiveDiarization ? 'có' : 'không có'} · HIGH ${counts.HIGH_CONFIDENCE || 0} · MEDIUM ${counts.MEDIUM_CONFIDENCE || 0} · LOW ${counts.LOW_CONFIDENCE || 0} · ngưỡng HIGH ${Number(alignment.thresholds?.high ?? 0.82).toFixed(2)} / MEDIUM ${Number(alignment.thresholds?.medium ?? 0.35).toFixed(2)}`;
+    const alignmentCounts = review.cues.reduce((summary, cue) => {
+      const key = cue.alignment?.level === 'word' ? 'word' : cue.alignment?.level === 'neighbor-offset' ? 'neighbor' : 'unaligned';
+      summary[key]++;
+      return summary;
+    }, { word: 0, neighbor: 0, unaligned: 0 });
+    $('speakerAlignmentSummary').textContent = `Whisper ${alignment.wordTimestamps || 0} mốc từ · ${alignmentCounts.word} câu căn trực tiếp · ${alignmentCounts.neighbor} câu căn theo mốc lân cận · ${alignmentCounts.unaligned} câu giữ thời gian hiện có · Pyannote exclusive: ${alignment.exclusiveDiarization ? 'có' : 'không có'} · HIGH ${counts.HIGH_CONFIDENCE || 0} · MEDIUM ${counts.MEDIUM_CONFIDENCE || 0} · LOW ${counts.LOW_CONFIDENCE || 0} · ngưỡng HIGH ${Number(alignment.thresholds?.high ?? 0.82).toFixed(2)} / MEDIUM ${Number(alignment.thresholds?.medium ?? 0.35).toFixed(2)}`;
     renderProfiles(review); renderSpeakerCards(review); renderSpeakerTurns(review); renderTimeline(review);
     $('saveDubTimeline').hidden = review.job.status !== 'needs_review';
     $('continueAutoDub').hidden = review.job.status !== 'needs_review';
