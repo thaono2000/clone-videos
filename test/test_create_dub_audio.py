@@ -30,6 +30,16 @@ class CreateDubAudioTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             dub.model_config({'inferenceTimesteps': 0}, 'fast')
 
+    def test_only_manually_confirmed_no_speech_is_excluded_from_voice_generation(self):
+        cues = [
+            {'text': 'Xin chào'},
+            {'text': 'Caption maybe speech', 'groundTruthReviewed': False, 'groundTruthStatus': 'no_speech'},
+            {'text': 'Sound effect caption', 'groundTruthReviewed': True, 'groundTruthStatus': 'no_speech'},
+        ]
+        speech, skipped = dub.filter_confirmed_non_speech(cues, 2)
+        self.assertEqual([cue['text'] for cue in speech], ['Xin chào', 'Caption maybe speech'])
+        self.assertEqual(skipped, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -127,6 +127,19 @@ def model_config(profile, mode='fast'):
     return {'model': MODEL_IDS[selected], 'model_key': selected, 'inference_timesteps': steps, 'cfg_value': cfg}
 
 
+def filter_confirmed_non_speech(cues, skipped_initial=0):
+    speech = []
+    skipped = int(skipped_initial)
+    for cue in cues:
+        if cue.get('groundTruthReviewed') is True and cue.get('groundTruthStatus') == 'no_speech':
+            skipped += 1
+        else:
+            speech.append(cue)
+    if skipped < 0:
+        raise RuntimeError('Số câu không lời không hợp lệ.')
+    return speech, skipped
+
+
 def cache_key(profile_id, text, reference_audio_hash='', reference_text='', model='mlx-community/VoxCPM2-4bit', inference_timesteps=7, cfg_value=2.0):
     transcript_hash = hashlib.sha256(reference_text.strip().encode("utf-8")).hexdigest()
     raw = f"{model}\0{profile_id}\0{reference_audio_hash}\0{transcript_hash}\0{inference_timesteps}\0{cfg_value}\0{text.strip()}"
@@ -151,10 +164,10 @@ def main():
     manifest_path, output_path = map(Path, sys.argv[1:3])
     engine = sys.argv[3]
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    cues = data.get("cues", [])
+    cues, skipped_no_speech = filter_confirmed_non_speech(data.get("cues", []), data.get("skippedNoSpeechCues", 0))
     duration = float(data.get("duration", 0))
-    if not cues or duration <= 0:
-        raise RuntimeError("SRT tiếng Việt trống hoặc video không hợp lệ.")
+    if (not cues and skipped_no_speech == 0) or duration <= 0:
+        raise RuntimeError("Không có câu thoại được duyệt hoặc video không hợp lệ.")
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg để tạo giọng đọc.")
@@ -348,9 +361,9 @@ def main():
     cpu_finished = resource.getrusage(resource.RUSAGE_SELF)
     peak_rss = cpu_finished.ru_maxrss
     metrics = {
-        "model": models_used[0] if len(models_used) == 1 else (models_used or ["macOS say"]),
+        "model": models_used[0] if len(models_used) == 1 else (models_used if multi else ["macOS say"]),
         "engine": engine, "tts_mode": tts_mode,
-        "voice_clone": engine in ("voxcpm2", "voxcpm2-multi"),
+        "voice_clone": engine in ("voxcpm2", "voxcpm2-multi") and bool(audits),
         "hardware_arch": platform.machine(),
         "audio_duration_seconds": duration,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
@@ -363,7 +376,7 @@ def main():
         "models_used": models_used,
         "model_metrics": model_metrics,
         "speaker_references": list(audits.values()),
-        "cues_expected": len(cues), "cues_in_output": len(clips),
+        "cues_expected": len(cues), "cues_in_output": len(clips), "cues_skipped_no_speech": skipped_no_speech,
     }
     metrics_path = Path(data.get("metricsPath") or str(output_path) + ".metrics.json")
     metrics_path.parent.mkdir(parents=True, exist_ok=True)

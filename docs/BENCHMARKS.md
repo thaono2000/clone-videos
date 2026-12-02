@@ -121,11 +121,15 @@ The production audio worker then generated four longer Vietnamese sentences usin
 
 ## Regression after production integration
 
-- `npm test`: 71 tests, 64 passed, 7 Chromium tests skipped by default, no failures.
-- `npm run test:python`: 23 passed.
-- `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 7 passed.
+- `npm test`: 75 tests, 66 passed, 9 Chromium tests skipped by default, no failures.
+- `npm run test:python`: 24 passed.
+- `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 9 passed.
 - `npm run test:ai-local`: local Qwen3, Demucs MPS, Whisper, ECAPA and FFmpeg checks passed.
 - `npm run check:ai`: default engines and optional VoxCPM2 8-bit all report installed, downloaded, runtime-ready and inference-verified.
 - Direct production-worker A/B: 4-bit and 8-bit both generated reference-conditioned output; actual results and limits are above.
 
 A complete episode was intentionally not exported: 62 MEDIUM and 26 LOW cues remain unconfirmed, and no one has listened to score the generated clone samples. The service's review gate prevents those cues from being silently accepted.
+
+## Manual speaker ground truth
+
+The review page now keeps the model's original speaker proposal and confidence band separate from human labels. Each cue can be labeled as one speaker, overlap, no speech, unclear, or a speaker outside the detected list. HIGH cues are also eligible for review. A human-confirmed `no_speech` cue does not invoke voice generation. Ground-truth JSON export stays disabled until every cue is marked reviewed and every single-speaker label has a selected speaker ID. Reported accuracy is exact speaker-ID agreement on those single-speaker cues; overlap, no-speech and unclear labels are counted separately. Missing model predictions count as disagreements. This workflow passed a Chromium fixture test and SQLite persistence tests. The real episode checkpoint currently has **0/137** manually reviewed cues; no accuracy result is claimed until the user reviews it.

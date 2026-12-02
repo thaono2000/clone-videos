@@ -288,6 +288,49 @@ async function bulkApproveSpeakers() {
   if (result) { speakerReview = result; renderSpeakerCards(result); renderTimeline(result); studioNotice(`Đã duyệt ${items.length} voice profile.`); }
 }
 
+const groundTruthStatusLabels = { pending: 'Chưa duyệt', speaker: 'Một speaker', overlap: 'Chồng lời', no_speech: 'Không có lời nói', unclear: 'Không rõ', untracked: 'Speaker ngoài danh sách' };
+function groundTruthStats(cues) {
+  const counts = Object.fromEntries(Object.keys(groundTruthStatusLabels).map(status => [status, 0]));
+  let reviewed = 0, speakerLabels = 0, incompleteSpeakerLabels = 0, correct = 0, predicted = 0;
+  const confusion = {};
+  for (const cue of cues) {
+    const isReviewed = cue.groundTruthReviewed === true;
+    const status = isReviewed ? (cue.groundTruthStatus || 'pending') : 'pending';
+    counts[status] = (counts[status] || 0) + 1;
+    if (!isReviewed || status === 'pending') continue;
+    reviewed++;
+    if (status !== 'speaker') continue;
+    const gold = cue.groundTruthSpeakerId || '';
+    if (!gold) { incompleteSpeakerLabels++; continue; }
+    speakerLabels++;
+    const model = cue.modelSuggestedSpeakerId || 'UNMAPPED';
+    if (model !== 'UNMAPPED') predicted++;
+    if (model === gold) correct++;
+    confusion[gold] ||= {};
+    confusion[gold][model] = (confusion[gold][model] || 0) + 1;
+  }
+  return { total: cues.length, reviewed, pending: Math.max(0, cues.length - reviewed), counts, speakerLabels, incompleteSpeakerLabels, correct, predicted, accuracy: speakerLabels ? correct / speakerLabels : null, coverage: speakerLabels ? predicted / speakerLabels : null, confusion };
+}
+
+function timelineGroundTruthDraft() {
+  if (!speakerReview) return [];
+  return [...$('dubTimeline').rows].map(row => {
+    const cue = speakerReview.cues[Number(row.dataset.index)] || {};
+    const reviewed = row.querySelector('[data-field="groundTruthReviewed"]')?.checked === true;
+    const status = reviewed ? row.querySelector('[data-field="groundTruthStatus"]')?.value || 'pending' : 'pending';
+    return { ...cue, groundTruthReviewed: reviewed, groundTruthStatus: status, groundTruthSpeakerId: status === 'speaker' ? row.querySelector('[data-field="groundTruthSpeakerId"]')?.value || null : null };
+  });
+}
+
+function updateGroundTruthSummary() {
+  if (!speakerReview) return;
+  const stats = groundTruthStats(timelineGroundTruthDraft());
+  const accuracy = stats.accuracy === null ? 'chưa có nhãn speaker' : `${stats.correct}/${stats.speakerLabels} (${(stats.accuracy * 100).toFixed(1)}%)`;
+  const coverage = stats.coverage === null ? '—' : `${stats.predicted}/${stats.speakerLabels} (${(stats.coverage * 100).toFixed(1)}%)`;
+  $('groundTruthSummary').textContent = `Đã nghe ${stats.reviewed}/${stats.total} · một speaker ${stats.counts.speaker} · chồng lời ${stats.counts.overlap} · không lời ${stats.counts.no_speech} · không rõ ${stats.counts.unclear} · speaker ngoài danh sách ${stats.counts.untracked} · nhãn speaker thiếu ID ${stats.incompleteSpeakerLabels} · model accuracy ${accuracy} · model coverage ${coverage}.`;
+  $('exportGroundTruth').disabled = stats.pending > 0 || stats.incompleteSpeakerLabels > 0 || stats.total === 0;
+}
+
 function renderTimeline(review) {
   const body = $('dubTimeline'); body.replaceChildren();
   const speakerIds = review.speakers.map(s => s.speakerId);
@@ -312,21 +355,43 @@ function renderTimeline(review) {
     const reasonLabels = { overlapping_speech: 'có lời chồng', temporal_embedding_conflict: 'thời gian và embedding lệch nhau', no_diarized_speech: 'Pyannote không tìm thấy lượt nói', low_temporal_coverage: 'độ phủ thời gian thấp', speaker_change_or_ambiguous: 'có thể đổi speaker trong câu', nearest_speech_turn: 'speaker ở lượt nói gần nhất', same_speaker_brackets_caption: 'cùng speaker ở trước và sau', embedding_suggestion_requires_confirmation: 'embedding chỉ là gợi ý', split_at_word_level_speaker_change_requires_review: 'tự tách tại ranh giới từ; cần xác nhận bản dịch' };
     const hybrid = cue.hybridEvidence;
     const hybridLabel = hybrid ? `Hybrid · transcript nguồn ${Math.round((hybrid.sourceTranscriptSimilarity || 0) * 100)}% / vocals ${Math.round((hybrid.vocalsTranscriptSimilarity || 0) * 100)}% · ECAPA nguồn ${hybrid.sourceEmbedding ? `${hybrid.sourceEmbedding.speakerId} ${hybrid.sourceEmbedding.score.toFixed(3)}` : '—'} / vocals ${hybrid.vocalsEmbedding ? `${hybrid.vocalsEmbedding.speakerId} ${hybrid.vocalsEmbedding.score.toFixed(3)}` : '—'} · ${hybrid.decision}${hybrid.conflict ? ' (mâu thuẫn, cần review)' : ''}` : '';
-    const flags = [statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, hybridLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
+    const flags = [`Model đề xuất: ${cue.modelSuggestedSpeakerId || 'không có'}`, statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, hybridLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
     const state = cell(row, flags.join(' · '));
     const approved = document.createElement('input'); approved.type = 'checkbox'; approved.dataset.field = 'speakerConfirmed'; approved.checked = cue.speakerConfirmed === true; approved.disabled = !select.value || confidenceStatus === 'HIGH_CONFIDENCE';
     const approveLabel = elem('label', undefined, 'quality-confirm'); approveLabel.append(approved, document.createTextNode(' Tôi đã nghe câu gốc và xác nhận speaker này.')); state.append(approveLabel);
     select.addEventListener('change', () => { approved.disabled = !select.value || confidenceStatus === 'HIGH_CONFIDENCE'; if (select.value && select.value !== cue.speakerId) approved.checked = true; });
+    const groundTruth = elem('div', undefined, 'ground-truth-controls');
+    const reviewed = document.createElement('input'); reviewed.type = 'checkbox'; reviewed.dataset.field = 'groundTruthReviewed'; reviewed.checked = cue.groundTruthReviewed === true;
+    const reviewedLabel = elem('label', undefined, 'quality-confirm'); reviewedLabel.append(reviewed, document.createTextNode(' Đã nghe và duyệt nhãn chuẩn')); groundTruth.append(reviewedLabel);
+    const outcome = document.createElement('select'); outcome.dataset.field = 'groundTruthStatus'; outcome.setAttribute('aria-label', 'Nhãn ground truth');
+    for (const [value, label] of Object.entries(groundTruthStatusLabels)) outcome.append(new Option(label, value));
+    outcome.value = cue.groundTruthReviewed ? cue.groundTruthStatus || 'pending' : 'pending';
+    const goldSpeaker = document.createElement('select'); goldSpeaker.dataset.field = 'groundTruthSpeakerId'; goldSpeaker.setAttribute('aria-label', 'Speaker ground truth');
+    goldSpeaker.append(new Option('Chọn speaker sau khi nghe', ''));
+    for (const id of speakerIds) goldSpeaker.append(new Option(id, id));
+    goldSpeaker.value = cue.groundTruthSpeakerId || '';
+    goldSpeaker.disabled = outcome.value !== 'speaker';
+    const useMapping = btn('Dùng mapping đã nghe', () => { goldSpeaker.value = select.value || ''; outcome.value = 'speaker'; goldSpeaker.disabled = false; syncGroundTruthSpeaker(); updateGroundTruthSummary(); });
+    useMapping.title = 'Chỉ bấm sau khi đã nghe câu gốc';
+    const syncGroundTruthSpeaker = () => {
+      if (!reviewed.checked || outcome.value !== 'speaker' || !goldSpeaker.value) return;
+      if (select.value !== goldSpeaker.value) { select.value = goldSpeaker.value; select.dispatchEvent(new Event('change')); }
+      if (!approved.disabled) approved.checked = true;
+    };
+    const updateGold = () => { goldSpeaker.disabled = outcome.value !== 'speaker'; if (outcome.value !== 'speaker') goldSpeaker.value = ''; syncGroundTruthSpeaker(); updateGroundTruthSummary(); };
+    outcome.addEventListener('change', updateGold); goldSpeaker.addEventListener('change', () => { syncGroundTruthSpeaker(); updateGroundTruthSummary(); }); reviewed.addEventListener('change', () => { syncGroundTruthSpeaker(); updateGroundTruthSummary(); });
+    groundTruth.append(outcome, goldSpeaker, useMapping); state.append(groundTruth);
     if (cue.overlap && (cue.speakerIds || []).length > 1) state.append(btn('Tách dòng để sửa', () => {
-      const split = cue.speakerIds.map(speakerId => ({ ...cue, speakerId, text: '' }));
+      const split = cue.speakerIds.map((speakerId, splitIndex) => ({ ...cue, cueId: `${cue.cueId || `cue-${index}`}:split-${splitIndex}`, speakerId, text: '', groundTruthReviewed: false, groundTruthStatus: 'pending', groundTruthSpeakerId: null }));
       review.cues.splice(index, 1, ...split); renderTimeline(review);
     }));
     if (review.job.status === 'done') state.append(btn('Tạo lại câu này', async () => {
       const result = await studioAction('segment/regenerate', { ...studioOpts(), jobId: review.job.id, index, start: Number(start.value), end: Number(end.value), speakerId: select.value, text: textarea.value });
       if (result) { speakerReview = null; $('speakerReviewPanel').hidden = true; studioNotice('Đang tạo lại câu và ghép lại video.'); }
     }));
-    row.dataset.index = index; body.append(row);
+    row.dataset.index = index; row.dataset.originalIndex = cue.originalIndex ?? index; row.dataset.cueId = cue.cueId || `cue-${row.dataset.originalIndex}`; body.append(row);
   }
+  updateGroundTruthSummary();
 }
 
 function confirmVisibleSpeakerSuggestions() {
@@ -379,6 +444,7 @@ async function openSpeakerReview(jobId) {
     $('continueAutoDub').hidden = review.job.status !== 'needs_review';
     $('bulkApproveSpeakers').hidden = review.job.status !== 'needs_review';
     $('bulkConfirmMedium').hidden = review.job.status !== 'needs_review';
+    $('exportGroundTruth').hidden = review.job.status !== 'needs_review';
     $('continueAutoDub').textContent = review.job.tts === 'linh' ? 'Tạo video bằng giọng tổng hợp (không clone)' : 'Tiếp tục tạo video clone theo speaker';
     $('speakerReviewPanel').scrollIntoView({ behavior: 'smooth' });
   } catch (error) { studioNotice(error.message, true); }
@@ -387,10 +453,15 @@ async function openSpeakerReview(jobId) {
 async function saveDubTimeline() {
   if (!speakerReview) return null;
   const cues = [...$('dubTimeline').rows].map(row => ({
+    cueId: row.dataset.cueId,
+    originalIndex: Number(row.dataset.originalIndex),
     start: Number(row.querySelector('[data-field="start"]').value),
     end: Number(row.querySelector('[data-field="end"]').value),
     speakerId: row.querySelector('[data-field="speakerId"]').value || null,
     speakerConfirmed: row.querySelector('[data-field="speakerConfirmed"]')?.checked === true,
+    groundTruthReviewed: row.querySelector('[data-field="groundTruthReviewed"]')?.checked === true,
+    groundTruthStatus: row.querySelector('[data-field="groundTruthReviewed"]')?.checked ? row.querySelector('[data-field="groundTruthStatus"]')?.value || 'pending' : 'pending',
+    groundTruthSpeakerId: row.querySelector('[data-field="groundTruthReviewed"]')?.checked && row.querySelector('[data-field="groundTruthStatus"]')?.value === 'speaker' ? row.querySelector('[data-field="groundTruthSpeakerId"]')?.value || null : null,
     text: row.querySelector('[data-field="text"]').value,
     sourceText: speakerReview.cues[Number(row.dataset.index)]?.sourceText || '',
   }));
@@ -398,6 +469,47 @@ async function saveDubTimeline() {
   const result = await studioAction('timeline/save', { authorized: $('aiAuthorized').checked, jobId: speakerReview.job.id, cues, speakerModels });
   if (result) { speakerReview = result; renderTimeline(result); studioNotice('Đã lưu speaker timeline và SRT tiếng Việt.'); }
   return result;
+}
+
+async function exportGroundTruth() {
+  if (!speakerReview) return;
+  const saved = await saveDubTimeline();
+  if (!saved) return;
+  const stats = groundTruthStats(saved.cues);
+  if (stats.pending || stats.incompleteSpeakerLabels) return studioNotice('Cần duyệt tất cả câu và chọn speaker cho mọi nhãn một-speaker trước khi xuất ground truth.', true);
+  const report = {
+    schema: 'ai-video-studio/speaker-ground-truth/v1',
+    jobId: saved.job.id,
+    media: saved.job.media,
+    exportedAt: new Date().toISOString(),
+    metrics: {
+      totalCues: stats.total,
+      reviewedCues: stats.reviewed,
+      labels: stats.counts,
+      singleSpeakerAccuracy: { correct: stats.correct, total: stats.speakerLabels, value: stats.accuracy, modelPredictionCoverage: stats.coverage },
+      confusion: stats.confusion,
+    },
+    cues: saved.cues.map((cue, index) => ({
+      cueId: cue.cueId || `cue-${index}`,
+      start: cue.start,
+      end: cue.end,
+      sourceText: cue.sourceText || '',
+      translatedText: cue.text,
+      modelSpeakerId: cue.modelSuggestedSpeakerId || null,
+      modelConfidenceStatus: cue.modelConfidenceStatus || null,
+      modelConfidence: cue.confidence ?? null,
+      humanReviewed: cue.groundTruthReviewed === true,
+      humanLabel: cue.groundTruthStatus || 'pending',
+      humanSpeakerId: cue.groundTruthSpeakerId || null,
+      reviewedAt: cue.groundTruthReviewedAt || null,
+    })),
+  };
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob), anchor = document.createElement('a');
+  const baseName = String(saved.job.media).split(/[\\/]/).pop().replace(/[^\w.-]+/g, '_');
+  anchor.href = url; anchor.download = `${baseName}.speaker-ground-truth.json`; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const accuracy = stats.accuracy === null ? 'không có câu một-speaker để chấm' : `${stats.correct}/${stats.speakerLabels} (${(stats.accuracy * 100).toFixed(1)}%)`;
+  studioNotice(`Đã lưu và xuất ground truth: ${stats.total} câu · accuracy speaker đơn ${accuracy}.`);
 }
 
 async function openEditor(file) {
@@ -454,6 +566,7 @@ $('studioQueuePause').addEventListener('click', async () => {
   if (result) renderStudio(await api('studio/state'));
 });
 $('saveDubTimeline').addEventListener('click', saveDubTimeline);
+$('exportGroundTruth').addEventListener('click', exportGroundTruth);
 $('continueAutoDub').addEventListener('click', async () => {
   if (!speakerReview) return;
   const saved = await saveDubTimeline();

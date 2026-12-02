@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createStudio } from '../src/studio-service.js';
-import { referenceCandidateTranscript, scoreReferenceTranscript } from '../src/auto-dub.js';
+import { cuesForVoiceGeneration, referenceCandidateTranscript, scoreReferenceTranscript } from '../src/auto-dub.js';
 
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(studio, id, statuses) {
@@ -43,6 +43,15 @@ test('reference transcript lookup keeps repeated candidate IDs scoped to each sp
   ]);
   assert.equal(referenceCandidateTranscript(transcripts, 'SPEAKER_00', { candidate_id: 'c00' }).transcript, 'speaker zero');
   assert.equal(referenceCandidateTranscript(transcripts, 'SPEAKER_02', { candidate_id: 'c00' }).transcript, 'speaker two');
+});
+
+test('only human-reviewed no-speech cues are omitted from voice generation', () => {
+  const cues = [
+    { text: 'Xin chào' },
+    { text: 'Maybe speech', groundTruthReviewed: false, groundTruthStatus: 'no_speech' },
+    { text: 'Sound effect', groundTruthReviewed: true, groundTruthStatus: 'no_speech' },
+  ];
+  assert.deepEqual(cuesForVoiceGeneration(cues).map(cue => cue.text), ['Xin chào', 'Maybe speech']);
 });
 
 test('SQLite migration adds dubbing checkpoints, speaker profiles and engine verification', async () => {
@@ -92,6 +101,36 @@ test('series batch queue pauses between jobs and reports per-episode review prog
     assert.equal(batch.total, 2);
     assert.equal(batch.needsReview, 2);
     assert.equal(batch.failed, 0);
+  } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('confirmed no-speech cues do not need speaker or voice profiles to continue', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-no-speech-'));
+  const input = video(root);
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => {
+      mkdirSync(workDir, { recursive: true });
+      return {
+        workDir, duration: 2, sourceAudio: '', vocalsAudio: '', backgroundAudio: '', verifiedEngines: [],
+        speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 0, candidates: [] }],
+        cues: [{ start: 0, end: 1, speakerId: null, confidence: 0.1, speakerConfidenceStatus: 'LOW_CONFIDENCE', sourceText: '', text: '[Nhạc nền] / no speech' }],
+      };
+    },
+    generateAutomaticDub: async (_file, output, checkpoint, assignments) => {
+      assert.equal(checkpoint.cues[0].groundTruthStatus, 'no_speech');
+      assert.deepEqual(assignments, {});
+      writeFileSync(output, 'dub-with-silent-voice');
+    },
+  });
+  try {
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    await waitFor(studio, id, ['needs_review']);
+    const review = studio.getSpeakerReview(id);
+    await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues.map(cue => ({ ...cue, groundTruthReviewed: true, groundTruthStatus: 'no_speech' })) });
+    studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id });
+    assert.equal((await waitFor(studio, id, ['done'])).status, 'done');
+    assert.equal(readFileSync(input + '.studio-dub.mp4', 'utf8'), 'dub-with-silent-voice');
   } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -169,8 +208,15 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     ]);
     assert.equal(batchPreviewCalls, 3);
     assert.equal(peakBatchPreviews, 1);
-    const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues, speakerModels: { SPEAKER_00: '8bit' } });
+    const savedTimeline = await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues.map(cue => ({ ...cue, groundTruthReviewed: true, groundTruthStatus: 'speaker', groundTruthSpeakerId: 'SPEAKER_00' })), speakerModels: { SPEAKER_00: '8bit' } });
     assert.equal(savedTimeline.speakers[0].model, '8bit');
+    assert.equal(savedTimeline.cues[0].groundTruthReviewed, true);
+    assert.equal(savedTimeline.cues[0].groundTruthStatus, 'speaker');
+    assert.equal(savedTimeline.cues[0].groundTruthSpeakerId, 'SPEAKER_00');
+    assert.equal(savedTimeline.cues[0].modelSuggestedSpeakerId, 'SPEAKER_00');
+    assert.equal(savedTimeline.cues[0].modelConfidenceStatus, 'HIGH_CONFIDENCE');
+    assert.equal(savedTimeline.cues[0].speakerConfidenceStatus, 'HIGH_CONFIDENCE');
+    await assert.rejects(() => studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues.map(cue => ({ ...cue, groundTruthReviewed: true, groundTruthStatus: 'pending' })) }), /Nhãn ground truth/);
     assert.match(savedTimeline.job.detail, /Đã xác nhận speaker cho 1 câu/);
     assert.equal(readFileSync(translatedSrt, 'utf8'), translatedBefore);
     const alignedSrt = join(root, '.download-state', 'dubbing', 'jobs', id, 'aligned-translated.srt');

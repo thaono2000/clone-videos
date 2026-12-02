@@ -358,9 +358,11 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
 
 export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false } = {}) {
   if (!checkpoint || !Array.isArray(checkpoint.cues) || !checkpoint.cues.length) throw Error('Không có timeline lồng tiếng đã phân tích.');
+  const speechCues = cuesForVoiceGeneration(checkpoint.cues);
+  if (!speechCues.length && !checkpoint.cues.every(cue => cue.groundTruthReviewed === true && cue.groundTruthStatus === 'no_speech')) throw Error('Timeline chưa có câu thoại được xác nhận để tạo giọng.');
   const clone = opts.tts !== 'linh';
   const profiles = {};
-  for (const cue of checkpoint.cues) {
+  for (const cue of speechCues) {
     if (!cue.speakerId) throw Error(`Câu ${cue.start.toFixed(2)} giây chưa xác định được speaker; chỉnh timeline trước khi lồng tiếng.`);
     const confidenceStatus = cue.speakerConfidenceStatus || ((cue.overlap || (Number(cue.confidence) || 0) < 0.35) ? 'LOW_CONFIDENCE' : (Number(cue.confidence) || 0) >= 0.82 ? 'HIGH_CONFIDENCE' : 'MEDIUM_CONFIDENCE');
     if (!['HIGH_CONFIDENCE', 'MANUALLY_CONFIRMED'].includes(confidenceStatus) && cue.speakerConfirmed !== true) throw Error(`Câu ${cue.start.toFixed(2)} giây có ánh xạ ${confidenceStatus}; hãy xác nhận đề xuất hoặc gán speaker thủ công trước khi lồng tiếng.`);
@@ -380,13 +382,14 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
   await mkdir(cacheDir, { recursive: true });
   const manifest = resolve(workDir, 'multispeaker.json'), voiceTrack = resolve(workDir, 'voice.wav'), voiceMetrics = `${voiceTrack}.metrics.json`;
   const temp = `${output}.${randomUUID()}.part.mp4`;
-  await writeFile(manifest, JSON.stringify({ duration: checkpoint.duration, cues: checkpoint.cues, profiles, cacheDir, metricsPath: voiceMetrics, ttsMode: opts.ttsMode || 'fast' }));
+  await writeFile(manifest, JSON.stringify({ duration: checkpoint.duration, cues: speechCues, skippedNoSpeechCues: checkpoint.cues.length - speechCues.length, profiles, cacheDir, metricsPath: voiceMetrics, ttsMode: opts.ttsMode || 'fast' }));
   try {
     const voiceStarted = performance.now();
     progress(5, clone ? 'VoxCPM2 đang tạo giọng theo từng speaker' : 'Đang tạo giọng tổng hợp local (không clone)');
     await run(clone ? voicePythonPath() : dubbingPythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, voiceTrack, clone ? 'voxcpm2-multi' : 'linh'], { signal, timeout: 6 * 3600000, progress: p => progress(Math.min(70, 5 + Math.round(p)), clone ? 'VoxCPM2 đang tạo lời thoại' : 'Giọng tổng hợp local đang đọc lời thoại') });
     const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
-    if (clone && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
+    if (clone && speechCues.length && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
+    voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
     const renderStarted = performance.now();
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
     const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
@@ -410,6 +413,10 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     await rm(resolve(workDir, 'stems'), { recursive: true, force: true });
     progress(100, clone ? 'Đã tạo bản lồng tiếng clone nhiều speaker' : 'Đã tạo video với giọng tổng hợp local (không clone)');
   } finally { await unlink(temp).catch(() => {}); await unlink(manifest).catch(() => {}); }
+}
+
+export function cuesForVoiceGeneration(cues) {
+  return (Array.isArray(cues) ? cues : []).filter(cue => !(cue.groundTruthReviewed === true && cue.groundTruthStatus === 'no_speech'));
 }
 
 export async function previewAutomaticVoice(profile, text, output, { signal, cacheDir } = {}) {
