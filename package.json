@@ -15,6 +15,7 @@
     "setup:dubbing": "bash scripts/setup-dubbing.sh",
     "setup:voxcpm": "bash scripts/setup-voxcpm.sh",
     "setup:speakers": "bash scripts/setup-speakers.sh",
+    "setup:asd": "bash scripts/setup-active-speaker.sh",
     "setup:ollama": "bash scripts/setup-ollama.sh",
     "setup:ffmpeg": "bash scripts/setup-ffmpeg.sh",
     "setup:all": "npm run setup:ffmpeg && npm run setup:ai && npm run setup:dubbing && npm run setup:speakers && npm run setup:voxcpm && npm run setup:ollama",

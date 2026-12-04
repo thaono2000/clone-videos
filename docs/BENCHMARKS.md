@@ -157,3 +157,25 @@ Regression after applying the ASR/translation fix:
 - `npm run test:python`: 24 passed, 0 failed.
 - `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 9 passed, 0 failed.
 - `npm run check:ai`: local engines reported installed, model-downloaded, runtime-ready and inference-verified.
+
+## Episode-quality v2 selective review and local visual ASD
+
+After applying the v2 patch, the read-only episode audit compared the old 137-cue SRT with the fresh 111-cue SRT. It found 66 old cues with text/time candidates, 43 with low temporal coverage and 28 changed-text cases; the net count difference is −26. These are review categories, not evidence that 26 spoken lines were deleted. Source and translated SRTs still pair 111/111 by ID/order/timestamp with no interval overlap. The job has 52 pending transcript/translation/timing reviews, 15 unmapped speaker cues, 28 timestamp proposals, 4 repeated ASR cues and 0 human-reviewed rows.
+
+MLX Whisper selective inference ran on 89 windows from source audio and Demucs vocals (178 track runs) in 54.79 seconds. Exact normalized transcript agreement was 44 windows, 34 differed, and both were blank in 11; none of these counts establishes speech absence. The measured maximum process RSS was 826 MiB, peak process footprint 2.85 GiB, with no swap. The four repeated “看够了” rows remain unconfirmed; broad context ASR recognizes a later phrase, while per-cue windows are inconsistent. Timing proposals were checked against source/vocals word timestamps, but ambiguous boundaries remain in review.
+
+The local Qwen3:8b repair handled 27 dense lines; 13 candidates were shorter. A separate review SRT also replaces two obvious English tokens in Vietnamese (`yet`, `sassy`). The combined review draft changes 15 cues and still has 19 density warnings under the existing timestamps. It is not semantically approved, is not used by the job, and did not overwrite the canonical translated SRT. No series character dictionary was made because no character names or relationships were confirmed.
+
+All three existing profile reference WAVs are present, 9.568–13.440 seconds, and MLX Whisper reproduced the stored Chinese transcripts with character error rate 0.0. Their consent field is `approved`, but all three profile links on this job remain `needs_review`; ECAPA scores are 0.9984, 0.9995 and 0.9976 and are not identity proof. No clone generation was run for this job.
+
+TalkNet-ASD was installed locally from upstream commit `6d6821479af485e251c4991487e40573b42181b4` and ran on MPS for the 20–75 second interval: 1,376 video frames, 28 anonymous face-track segments, and 2,621 normalized score windows. Wall time was 217.79 seconds; a one-second `ps` sampler observed 945.9 MiB peak RSS for the model process. Separate Metal allocation and GPU utilization were not measured. The preview is 55.04 seconds H.264/AAC and full FFmpeg decode passed. The adapter surfaced anonymous visual candidates on 22 cues, including one currently unmapped cue; there are **0 confirmed track-to-speaker mappings** and no human-confirmed visual calibration. The preview/report are local review material only.
+
+Regression after the v2 patch:
+
+- `npm test`: 101 tests, 92 passed, 9 skipped by default, 0 failed.
+- `npm run test:python`: 30 tests, 29 passed, 1 skipped, 0 failed.
+- `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 9 passed, 0 failed.
+- `npm run check:ai`: all configured local engines report ready and inference-verified.
+- `node --test test/episode-quality.test.js test/subtitle-quality.test.js`: 20 passed, 0 failed.
+
+The current job remains `needs_review`. No full dubbed episode, post-clone verification report, or `voice.wav.metrics.json` exists because the independent review and consent-link gates have not been completed. No source/video/SRT/checkpoint file was overwritten.

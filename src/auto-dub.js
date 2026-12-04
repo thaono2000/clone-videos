@@ -6,6 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseSrt, toSrt, translateCues, ollamaRequest, unloadOllama } from './subtitles.js';
 import { assertPairedSubtitles, inspectSourceCues, inspectTranslation, guardAlignedTiming, markQualityReview } from './subtitle-quality.js';
+import { pendingQuality, applyVisualEvidence } from './episode-quality.js';
+import { createReadStream } from 'node:fs';
 import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from './speakers.js';
 import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
@@ -68,7 +70,7 @@ async function transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDi
     const { size, mtimeMs } = statSync(path);
     return { path, size, mtimeMs };
   });
-  const cacheKey = createHash('sha256').update(JSON.stringify({ model: opts.whisperModel, language: opts.source, audio: audioStats, targets })).digest('hex');
+  const cacheKey = createHash('sha256').update(JSON.stringify({ algorithm: 'pcm-window-v2', model: opts.whisperModel, language: opts.source, audio: audioStats, targets })).digest('hex');
   const cachePath = resolve(workDir, 'hybrid-targeted-asr-cache.json');
   if (existsSync(cachePath)) {
     try {
@@ -80,7 +82,7 @@ async function transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDi
   const output = resolve(workDir, 'hybrid-targeted-asr-output.json');
   await atomicText(input, JSON.stringify({ tracks: { source: sourceAudio, vocals: vocalsAudio }, targets }), { replace: true });
   progress?.(0, 'Whisper kiểm tra ' + targets.length + ' câu yếu trên audio gốc và vocals');
-  await run(pythonPath(), [resolve(project, 'scripts/transcribe_targeted.py'), input, output, '--model', opts.whisperModel, '--language', opts.source], { signal, timeout: 6 * 3600000 });
+  await run(pythonPath(), [resolve(project, 'scripts/transcribe_targeted_fast.py'), input, output, '--model', opts.whisperModel, '--language', opts.source], { signal, timeout: 6 * 3600000 });
   const result = JSON.parse(await readFile(output, 'utf8'));
   await atomicText(cachePath, JSON.stringify({ cacheKey, results: result.targets || [] }), { replace: true });
   return result.targets || [];
@@ -342,12 +344,22 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     threshold: { transcript: 0.75, embedding: threshold.embedding, embeddingMargin: threshold.embeddingMargin },
   };
   const guarded = guardAlignedTiming(originalMapping, mapped, { duration });
-  const cues = guarded.flatMap((cue, index) => {
+  let cues = guarded.flatMap((cue, index) => {
     const timingReview = cue.timingReview || alignedSourceCues[index].timingReview;
     const flags = [...sourceQuality[index], ...translationQuality[index].issues, ...(timingReview ? [timingReview.reason] : [])];
     const paired = { ...cue, ...(timingReview ? { timingReview } : {}), sourceText: sourceCues[index].text, text: translated[index].text };
     return splitCueAtSpeakerChanges(paired, analysis.turns || [], exclusiveTurns).map((part, partIndex) => markQualityReview({ ...part, sourceCueId: `source-${sourceOrder[chronological[index].index].index + 1}`, sourcePartIndex: partIndex }, flags));
   }).sort((a, b) => a.start - b.start || a.end - b.end);
+  // Optional output from a local ASD engine, explicitly calibrated to this episode.
+  const asdPath = file + '.asd.json';
+  if (existsSync(asdPath)) {
+    if (statSync(asdPath).size > 10000000) throw Error('ASD evidence too large.');
+    const evidence = JSON.parse(await readFile(asdPath, 'utf8'));
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(file)) { signal?.throwIfAborted(); hash.update(chunk); }
+    if (evidence.mediaSha256 !== hash.digest('hex')) throw Error('ASD evidence belongs to a different video.');
+    cues = applyVisualEvidence(cues, evidence, (analysis.speakers || []).map(s => s.speaker_id));
+  }
   await atomicText(resolve(workDir, 'subtitle-quality.json'), JSON.stringify({ source: sourceQuality, translation: translationQuality, targetedAsr: targetedResults.filter(item => sourceQuality[item.index]?.length).map(item => ({sourceCueId: `source-${sourceOrder[chronological[item.index].index].index + 1}`, track:item.track, transcript:item.transcript, words:item.words})), cues: cues.filter(c => c.qualityIssues?.length).map(c => ({sourceCueId:c.sourceCueId, issues:c.qualityIssues, timingReview:c.timingReview || null})) }, null, 2), { replace: true });
   // Keep the user-facing translated SRT paired with the original SRT.
   // Splits can change cue counts; overwriting the input would break a retry.
@@ -370,6 +382,8 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
 
 export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false } = {}) {
   if (!checkpoint || !Array.isArray(checkpoint.cues) || !checkpoint.cues.length) throw Error('Không có timeline lồng tiếng đã phân tích.');
+  const unresolvedQuality = pendingQuality(checkpoint.cues);
+  if (unresolvedQuality.length) throw Error(`Còn ${unresolvedQuality.length} câu cần duyệt chất lượng ASR/dịch/timing.`);
   const speechCues = cuesForVoiceGeneration(checkpoint.cues);
   if (!speechCues.length && !checkpoint.cues.every(cue => cue.groundTruthReviewed === true && cue.groundTruthStatus === 'no_speech')) throw Error('Timeline chưa có câu thoại được xác nhận để tạo giọng.');
   const clone = opts.tts !== 'linh';
@@ -402,18 +416,37 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
     if (clone && speechCues.length && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
     voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
+    // Run ASR only after the clone process exits (no concurrent MLX model loads).
+    const verificationPath = resolve(workDir, 'post-clone-verification.json');
+    if (speechCues.length && process.env.STUDIO_POSTCLONE_VERIFY !== '0') {
+      try {
+        progress(71, 'Whisper kiểm tra track giọng Việt trước khi ghép video');
+        await run(pythonPath(), [resolve(project, 'scripts/verify_dub_track.py'), manifest, voiceTrack, verificationPath, '--model', opts.whisperModel || 'mlx-community/whisper-small-mlx'], { signal, timeout: 6 * 3600000 });
+        const verification = JSON.parse(await readFile(verificationPath, 'utf8'));
+        voiceMetricsData.post_clone_verification = { total: verification.total, pass: verification.pass, review: verification.review, report: 'post-clone-verification.json' };
+        if (process.env.STUDIO_POSTCLONE_STRICT === '1' && verification.review) throw Error(`Post-clone ASR: ${verification.review} câu cần kiểm tra.`);
+      } catch (error) {
+        if (signal?.aborted || process.env.STUDIO_POSTCLONE_STRICT === '1') throw error;
+        voiceMetricsData.post_clone_verification = { status: 'failed', error: String(error.message || error).slice(0, 500) };
+        await atomicText(verificationPath, JSON.stringify(voiceMetricsData.post_clone_verification), { replace: true });
+      }
+    } else voiceMetricsData.post_clone_verification = { status: speechCues.length ? 'disabled' : 'no_speech' };
+    await atomicText(voiceMetrics, JSON.stringify(voiceMetricsData, null, 2), { replace: true });
     const renderStarted = performance.now();
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
     const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
     await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });
     const result = await probe(temp, signal);
-    if (!result.video || !result.audio || result.duration <= 0) throw Error('File lồng tiếng không hợp lệ.');
+    if (!result.video || !result.audio || result.duration <= 0 || Math.abs(result.duration - checkpoint.duration) > 0.25) throw Error('File lồng tiếng không hợp lệ hoặc lệch thời lượng.');
+    const fullDecode = process.env.STUDIO_VERIFY_FULL_OUTPUT !== '0';
+    if (fullDecode) await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-i', temp, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], { signal, timeout: 6 * 3600000 });
     checkpoint.benchmark = {
       engine: clone ? 'VoxCPM2 multi-speaker voice cloning' : 'macOS say synthetic voice (not cloned)',
       voice: voiceMetricsData,
       voiceStageElapsedSeconds: Number(((renderStarted - voiceStarted) / 1000).toFixed(2)),
       renderElapsedSeconds: Number(((performance.now() - renderStarted) / 1000).toFixed(2)),
       outputDurationSeconds: result.duration,
+      fullDecodeVerified: fullDecode,
       videoStreamCopied: true,
       backgroundAudioPreserved: true,
       measuredAt: new Date().toISOString(),

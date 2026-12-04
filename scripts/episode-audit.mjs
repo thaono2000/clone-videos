@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { resolve, dirname, relative, isAbsolute, sep } from 'node:path';
+import { parseArgs } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
+import { parseSrt } from '../src/subtitles.js';
+import { assertPairedSubtitles, inspectSourceCues, inspectTranslation } from '../src/subtitle-quality.js';
+import { compareCueVersions, buildQualityReport } from '../src/episode-quality.js';
+const {values:a}=parseArgs({options:{old:{type:'string'},source:{type:'string'},translated:{type:'string'},draft:{type:'string'},quality:{type:'string'},db:{type:'string'},job:{type:'string'},out:{type:'string'}}});
+if(!a.source||!a.translated||!a.out||Boolean(a.db)!==Boolean(a.job))throw Error('Usage: node scripts/episode-audit.mjs --source original.srt --translated translated.srt --old old.srt --draft draft.srt --quality subtitle-quality.json --db .download-state/studio.sqlite --job ID --out new-report.json');
+const read=p=>parseSrt(readFileSync(p,'utf8'));
+const source=read(a.source),translated=read(a.translated);let pairing='PASS';try{assertPairedSubtitles(source,translated)}catch(e){pairing=e.message;}
+const flags=inspectSourceCues(source,'zh'),rates=inspectTranslation(translated,'vi');
+const report={pairing,sourceCount:source.length,translatedCount:translated.length,sourceFlags:flags.map((issues,i)=>({id:i+1,issues,...source[i]})).filter(r=>r.issues.length),denseTranslation:rates.map((r,i)=>({id:i+1,...r,...translated[i]})).filter(r=>r.issues.length)};
+if(a.old)report.versionComparison=compareCueVersions(read(a.old),source);
+if(a.draft){const draft=read(a.draft);assertPairedSubtitles(source,draft);report.draftComparison={changed:draft.filter((c,i)=>c.text!==translated[i]?.text).length,dense:inspectTranslation(draft,'vi').filter(c=>c.issues.length).length,interpretation:'Draft only; no automatic replacement.'};}
+if(a.quality)report.quality=JSON.parse(readFileSync(a.quality,'utf8'));
+if(a.db){const db=new DatabaseSync(resolve(a.db),{readOnly:true});try{const row=db.prepare('SELECT id,media,status,checkpoint FROM studio_jobs WHERE id=?').get(a.job);if(!row?.checkpoint)throw Error('Job checkpoint not found');const cp=JSON.parse(row.checkpoint);report.job={id:row.id,media:row.media,status:row.status,...buildQualityReport(cp.cues??[])};report.speakerSuggestions=(cp.speakers??[]).map(s=>({speakerId:s.speaker_id,matches:s.matches??[],seriesMatches:s.seriesMatchSuggestions??[]}));const root=dirname(dirname(resolve(a.db)));const assignments=db.prepare(`SELECT a.speaker_id,a.profile_id,a.score,a.status,p.character_name,p.consent_status,p.reference_audio,p.reference_text FROM studio_speaker_assignments a LEFT JOIN voice_profiles p ON a.profile_id=p.id WHERE a.media=?`).all(row.media);report.profileAudit=assignments.map(x=>{const path=x.reference_audio?resolve(root,x.reference_audio):null;const rel=path?relative(resolve(root,'.download-state','voice-library'),path):null;const inLibrary=rel!==null&&rel!==''&&!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep);return {speakerId:x.speaker_id,profileId:x.profile_id,status:x.status,score:x.score,characterName:x.character_name,consentStatus:x.consent_status,referenceFilePresent:inLibrary&&existsSync(path),referenceTranscriptPresent:Boolean(x.reference_text?.trim()),requiresSpeakerListening:true};});report.duplicateProfileIds=assignments.filter(x=>x.profile_id&&assignments.filter(y=>y.profile_id===x.profile_id).length>1).map(x=>x.profile_id).filter((x,i,a)=>a.indexOf(x)===i);}finally{db.close();}}
+writeFileSync(a.out,JSON.stringify(report,null,2),{flag:'wx',mode:0o600});console.log(JSON.stringify({pairing,sourceCount:source.length,sourceFlags:report.sourceFlags.length,dense:report.denseTranslation.length,output:a.out}));

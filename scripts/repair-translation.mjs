@@ -1,0 +1,12 @@
+#!/usr/bin/env node
+import {readFileSync,writeFileSync} from 'node:fs';
+import {parseArgs} from 'node:util';
+import {parseSrt,toSrt,ollamaRequest,unloadOllama} from '../src/subtitles.js';
+import {assertPairedSubtitles} from '../src/subtitle-quality.js';
+import {spokenUnits,loadCharacterDictionary} from '../src/episode-quality.js';
+const {values:a}=parseArgs({options:{source:{type:'string'},translated:{type:'string'},out:{type:'string'},model:{type:'string',default:'qwen3:8b'},dictionary:{type:'string'},authorized:{type:'boolean'}}});
+if(!a.authorized||!a.source||!a.translated||!a.out||!/^[-\w.:]+$/.test(a.model)||/[-:]cloud$/i.test(a.model))throw Error('Need authorized local content, source/translated SRT, fresh output and local Ollama model');
+const read=p=>parseSrt(readFileSync(p,'utf8'));const source=read(a.source),old=read(a.translated);assertPairedSubtitles(source,old);const dictionary=loadCharacterDictionary(a.dictionary);const draft=old.map(c=>({...c})),rows=[];
+const rate=(c,t=c.text)=>spokenUnits(t)/(c.end-c.start);const flagged=old.map((c,i)=>rate(c)>5?i:null).filter(i=>i!==null);
+try{for(const i of flagged){const c=source[i],t=old[i],id=i+1;const response=await ollamaRequest({model:a.model,source:'zh',target:'vi',batch:[{id,text:c.text,previousTranslation:t.text,durationSeconds:c.end-c.start,maxSpokenUnits:Math.max(1,Math.floor((c.end-c.start)*4.5)),maxChars:Math.max(4,Math.floor((c.end-c.start)*15))}],context:source.slice(Math.max(0,i-4),i).map(c=>c.text),nextContext:source.slice(i+1,i+5).map(c=>c.text),translatedContext:old.slice(Math.max(0,i-4),i).map(c=>c.text),characterDictionary:dictionary,fitDurations:true});const candidate=Array.isArray(response)&&response.length===1&&response[0].id===id&&typeof response[0].text==='string'?response[0].text.trim().replace(/\n\s*\n/g,'\n'):'';const usable=candidate&&candidate.length<=4000&&rate(t,candidate)<rate(t);if(usable)draft[i].text=candidate;rows.push({id,source:c.text,original:t.text,candidate,originalRate:rate(t),candidateRate:candidate?rate(t,candidate):null,shorter:Boolean(usable),requiresHumanReview:true});}}finally{await unloadOllama(a.model);}
+assertPairedSubtitles(source,draft);writeFileSync(a.out,toSrt(draft),{flag:'wx',mode:0o600});writeFileSync(a.out+'.json',JSON.stringify({rows,interpretation:'Only length improved automatically; semantic quality unverified. Do not replace approved SRT without review.'},null,2),{flag:'wx',mode:0o600});console.log(JSON.stringify({flagged:flagged.length,shorter:rows.filter(r=>r.shorter).length,output:a.out}));

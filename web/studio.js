@@ -356,7 +356,8 @@ function renderTimeline(review) {
     const reasonLabels = { overlapping_speech: 'có lời chồng', temporal_embedding_conflict: 'thời gian và embedding lệch nhau', no_diarized_speech: 'Pyannote không tìm thấy lượt nói', low_temporal_coverage: 'độ phủ thời gian thấp', speaker_change_or_ambiguous: 'có thể đổi speaker trong câu', nearest_speech_turn: 'speaker ở lượt nói gần nhất', same_speaker_brackets_caption: 'cùng speaker ở trước và sau', embedding_suggestion_requires_confirmation: 'embedding chỉ là gợi ý', split_at_word_level_speaker_change_requires_review: 'tự tách tại ranh giới từ; cần xác nhận bản dịch' };
     const hybrid = cue.hybridEvidence;
     const hybridLabel = hybrid ? `Hybrid · transcript nguồn ${Math.round((hybrid.sourceTranscriptSimilarity || 0) * 100)}% / vocals ${Math.round((hybrid.vocalsTranscriptSimilarity || 0) * 100)}% · ECAPA nguồn ${hybrid.sourceEmbedding ? `${hybrid.sourceEmbedding.speakerId} ${hybrid.sourceEmbedding.score.toFixed(3)}` : '—'} / vocals ${hybrid.vocalsEmbedding ? `${hybrid.vocalsEmbedding.speakerId} ${hybrid.vocalsEmbedding.score.toFixed(3)}` : '—'} · ${hybrid.decision}${hybrid.conflict ? ' (mâu thuẫn, cần review)' : ''}` : '';
-    const flags = [`Model đề xuất: ${cue.modelSuggestedSpeakerId || 'không có'}`, statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, hybridLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
+    const visualLabel = cue.visualTrackCandidates?.length ? `Active speaker hình ảnh (ẩn danh): ${cue.visualTrackCandidates.map(x => `${x.trackId} ${Math.round(x.coverage * 100)}%`).join(', ')} — chưa ánh xạ nhân vật` : '';
+    const flags = [`Model đề xuất: ${cue.modelSuggestedSpeakerId || 'không có'}`, statusLabel, cue.overlap ? 'Chồng lời — cần tách' : '', reasonLabels[cue.speakerConfidenceReason] || cue.speakerConfidenceReason || '', evidenceLabel, hybridLabel, visualLabel, `${Math.round((cue.confidence || 0) * 100)}%`].filter(Boolean);
     const state = cell(row, flags.join(' · '));
     const approved = document.createElement('input'); approved.type = 'checkbox'; approved.dataset.field = 'speakerConfirmed'; approved.checked = cue.speakerConfirmed === true; approved.disabled = !select.value || confidenceStatus === 'HIGH_CONFIDENCE';
     const approveLabel = elem('label', undefined, 'quality-confirm'); approveLabel.append(approved, document.createTextNode(' Tôi đã nghe câu gốc và xác nhận speaker này.')); state.append(approveLabel);
@@ -396,6 +397,23 @@ function renderTimeline(review) {
       next.scrollIntoView({block:'center'}); next.querySelector('audio')?.play().catch(() => {});
     });
     groundTruth.append(outcome, goldSpeaker, useMapping, confirmHeard, nextReview); state.append(groundTruth);
+    if (cue.visualEvidence) state.append(elem('p', `ASD gợi ý ${cue.visualEvidence.speakerId} · coverage ${Math.round(cue.visualEvidence.coverage*100)}%${cue.visualEvidence.conflict?' · mâu thuẫn':''} · chưa xác nhận`, 'muted'));
+    if (cue.qualityIssues?.length) {
+      const qualityBox=elem('div',undefined,'ground-truth-controls');
+      qualityBox.append(elem('p', `Chất lượng: ${cue.qualityIssues.join(', ')}`, 'notice warning'));
+      const quality= document.createElement('input'); quality.type='checkbox'; quality.dataset.field='qualityReviewed'; quality.checked=cue.qualityReviewed===true;
+      const label=elem('label',undefined,'quality-confirm'); label.append(quality,document.createTextNode(' Đã nghe/đối chiếu và xác nhận ASR, bản dịch, timing của câu này'));qualityBox.append(label);
+      quality.addEventListener('change',()=>{quality.dataset.explicit=quality.checked?'1':'0';});
+      const reset=()=>{quality.checked=false;quality.dataset.explicit='0';};
+      for (const control of [start,end,select,textarea]) control.addEventListener('input',reset);
+      for (const control of [start,end,select,textarea]) control.addEventListener('change',reset);
+      if (cue.timingReview) {
+        const t=cue.timingReview;
+        qualityBox.append(elem('p',`Timing đề xuất: ${t.proposedStart} → ${t.proposedEnd} · ${t.reason}`, 'muted'));
+        if (!cue.translationSplit && Number.isFinite(t.proposedStart) && Number.isFinite(t.proposedEnd) && t.proposedStart>=0 && t.proposedEnd>t.proposedStart) qualityBox.append(btn('Điền timing đề xuất (chưa duyệt)',()=>{start.value=t.proposedStart;end.value=t.proposedEnd;refreshApproval();reset();}));
+      }
+      state.append(qualityBox);
+    }
     if (cue.overlap && (cue.speakerIds || []).length > 1) state.append(btn('Tách dòng để sửa', () => {
       const split = cue.speakerIds.map((speakerId, splitIndex) => ({ ...cue, cueId: `${cue.cueId || `cue-${index}`}:split-${splitIndex}`, speakerId, text: '', speakerConfirmed: false, speakerConfidenceStatus: 'LOW_CONFIDENCE', groundTruthReviewed: false, groundTruthStatus: 'pending', groundTruthSpeakerId: null }));
       review.cues.splice(index, 1, ...split); renderTimeline(review);
@@ -474,6 +492,8 @@ async function saveDubTimeline() {
     end: Number(row.querySelector('[data-field="end"]').value),
     speakerId: row.querySelector('[data-field="speakerId"]').value || null,
     speakerConfirmed: row.querySelector('[data-field="speakerConfirmed"]')?.checked === true,
+    qualityReviewed: row.querySelector('[data-field="qualityReviewed"]')?.checked === true,
+    qualityReviewExplicit: row.querySelector('[data-field="qualityReviewed"]')?.dataset.explicit === '1',
     groundTruthReviewed: row.querySelector('[data-field="groundTruthReviewed"]')?.checked === true,
     groundTruthStatus: row.querySelector('[data-field="groundTruthReviewed"]')?.checked ? row.querySelector('[data-field="groundTruthStatus"]')?.value || 'pending' : 'pending',
     groundTruthSpeakerId: row.querySelector('[data-field="groundTruthReviewed"]')?.checked && row.querySelector('[data-field="groundTruthStatus"]')?.value === 'speaker' ? row.querySelector('[data-field="groundTruthSpeakerId"]')?.value || null : null,

@@ -66,5 +66,5 @@ export function guardAlignedTiming(original, proposed, {maxShift=1.5, duration=I
 export function markQualityReview(cue, flags) {
   const issues=[...new Set([...(flags||[]),...(cue.timingReview?[cue.timingReview.reason]:[])])];
   if(!issues.length) return cue;
-  return {...cue,qualityIssues:issues,speakerConfirmed:false,speakerConfidenceStatus:'LOW_CONFIDENCE',speakerConfidenceReason:`quality_review:${issues.join(',')}`};
+  return {...cue,qualityIssues:issues,qualityReviewed:false};
 }
