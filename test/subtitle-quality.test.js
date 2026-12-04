@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {assertPairedSubtitles,inspectSourceCues,inspectTranslation,guardAlignedTiming,markQualityReview} from '../src/subtitle-quality.js';
+const c=(start,end,text='你好')=>({start,end,text});
+test('same number does not mean paired',()=>{assert.throws(()=>assertPairedSubtitles([c(0,1)],[c(1,2,'Chào')]),/câu 1/);assert.doesNotThrow(()=>assertPairedSubtitles([c(0,1)],[c(0,1,'Chào')]));});
+test('detect repeated short ASR runs without deleting',()=>{const a=Array.from({length:24},(_,i)=>c(i,i+.2,'再'));assert.equal(inspectSourceCues(a).filter(x=>x.includes('repeated_asr_run')).length,24);assert.equal(a.length,24);});
+test('mixed language is warning, not deletion',()=>{assert.deepEqual(inspectSourceCues([c(0,1,'虎 JOIN'),c(1,2,'être')]),[['mixed_language_review'],['unexpected_language_review']]);});
+test('reject large shift but preserve proposed timing for review',()=>{const [r]=guardAlignedTiming([c(0,1)],[c(9,10)]);assert.equal(r.start,0);assert.equal(r.timingReview.proposedStart,9);});
+test('reject reordered and newly overlapping timing',()=>{const a=[c(0,1),c(1,2)];const b=guardAlignedTiming(a,[c(.5,1.5),c(1,2)]);assert.equal(b[0].start,0);assert.equal(b[0].timingReview.reason,'alignment_order_or_overlap');});
+test('allow conservative nonconflicting timing',()=>{const a=[c(0,1),c(2,3)];assert.deepEqual(guardAlignedTiming(a,[c(.1,1.1),c(2,3)]),[c(.1,1.1),c(2,3)]);});
+test('do not flag existing overlap merely for existing',()=>{const a=[c(0,2),c(1,3)];assert.deepEqual(guardAlignedTiming(a,a),a);});
+test('quality review cannot remain HIGH',()=>{const a=markQualityReview({...c(0,1),speakerConfidenceStatus:'HIGH_CONFIDENCE'},['repeated_asr_run']);assert.equal(a.speakerConfidenceStatus,'LOW_CONFIDENCE');assert.equal(a.speakerConfirmed,false);});
+test('translation density is a warning',()=>{assert.equal(inspectTranslation([c(0,1,'Một hai ba bốn năm sáu')])[0].issues[0],'dense_translation_review');});

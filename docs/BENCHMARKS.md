@@ -133,3 +133,27 @@ A complete episode was intentionally not exported: 62 MEDIUM and 26 LOW cues rem
 ## Manual speaker ground truth
 
 The review page now keeps the model's original speaker proposal and confidence band separate from human labels. Each cue can be labeled as one speaker, overlap, no speech, unclear, or a speaker outside the detected list. HIGH cues are also eligible for review. A human-confirmed `no_speech` cue does not invoke voice generation. Ground-truth JSON export stays disabled until every cue is marked reviewed and every single-speaker label has a selected speaker ID. Reported accuracy is exact speaker-ID agreement on those single-speaker cues; overlap, no-speech and unclear labels are counted separately. Missing model predictions count as disagreements. This workflow passed a Chromium fixture test and SQLite persistence tests. The real episode checkpoint currently has **0/137** manually reviewed cues; no accuracy result is claimed until the user reviews it.
+
+## ASR and translation fix: fresh episode 1 run
+
+On 2026-12-04, a byte-for-byte test copy of episode 1 was processed as a new job (`d3cad060-ccd9-4ae1-b738-eaa2b8123d43`). The source video, prior subtitles, old dub and old checkpoint were preserved and were not used as transcription inputs. The test copy is 435.329 seconds, H.264 video with AAC stereo audio at 44.1 kHz. The host was verified as a MacBook Pro with Apple M3 Pro and 18 GB memory.
+
+The fresh local pipeline completed ASR, Demucs, Pyannote, ECAPA, hybrid evidence and Qwen3 translation in 713.826 seconds. It produced 111 source cues and 111 translated cues. Cue order, IDs and timestamps match across those two SRTs (111/111); no subtitle intervals overlap. This proves file pairing, not transcript accuracy.
+
+The quality report flags 4 repeated ASR cues, 27 Vietnamese cues above the heuristic 5 whitespace-units/second limit, 24 proposed timestamp moves over 1.5 seconds, and 4 ordering/overlap timing proposals. The conservative guard kept those 28 risky timing proposals at their original timestamps. Targeted Whisper on source and Demucs vocals, plus word-level timestamps, independently supports several large shifts (roughly 2–11 seconds), but line segmentation and text are still ambiguous in parts of the 233–242 second scene. Four repeated “看够了” cues are not confirmed by the independent context pass. These items need listening review before changing the aligned SRT or exporting speech.
+
+A second Qwen3:8b local translation pass produced a separate review draft for all 111 cues. It changed 89 strings; 32 cues exceeded the same 5-units/second heuristic when evaluated against the current, not-yet-confirmed timings. The draft fixes the mixed English word in cue 31 but still has lines that need language/context review. It was not adopted as the production Vietnamese SRT and was not sent to voice generation.
+
+The hybrid alignment is HIGH 27, MEDIUM 27, LOW 57; 15 cues have no speaker assignment. Hybrid evidence auto-confirmed 0 cues. Speaker embeddings matched the three prior approved voice profiles at cosine scores 0.9984, 0.9995 and 0.9976. The corresponding profiles are exposed on this test job as **needs-review suggestions**, not accepted speaker assignments. These similarity scores are not a human identity or voice-quality score.
+
+The test job has not generated any clone audio or MP4: review is still required. Therefore there is no `voice.wav.metrics.json`, no output FFprobe result, and no full-file FFmpeg decode result for this run. Peak process/system RAM, CPU, Metal allocation and GPU utilization were not recorded during the 713.826-second pipeline; no performance values are inferred from model placement or a later spot check. No ground-truth labels or measured speaker accuracy are available.
+
+Artifacts for local review, including fresh SRTs, quality report, targeted ASR results and source/vocals WAV clips, are under the ignored `asr-translation-fix-test/` directory. None of those media, transcripts, audio samples, checkpoints or local database changes belong in a source commit.
+
+Regression after applying the ASR/translation fix:
+
+- `node --test test/subtitle-quality.test.js`: 9 passed.
+- `npm test`: 81 passed, 9 skipped by default, 0 failed.
+- `npm run test:python`: 24 passed, 0 failed.
+- `VDL_BROWSER_TEST=1 node --test test/browser.test.js`: 9 passed, 0 failed.
+- `npm run check:ai`: local engines reported installed, model-downloaded, runtime-ready and inference-verified.

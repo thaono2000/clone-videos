@@ -55,7 +55,8 @@ def transcribe_targets(manifest, model, language):
                             })
                 transcript = ''.join(word['word'] for word in words).strip()
                 if not transcript:
-                    transcript = ' '.join(str(item.get('text') or '').strip() for item in decoded.get('segments', [])).strip()
+                    # Segment fallback is evidence only when the segment intersects the target.
+                    transcript = ' '.join(str(item.get('text') or '').strip() for item in decoded.get('segments', []) if padded_start + float(item.get('start', 0)) < end and padded_start + float(item.get('end', 0)) > start).strip()
                 results.append({
                     'index': int(target['index']), 'track': track,
                     'language': decoded.get('language', language),

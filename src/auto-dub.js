@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseSrt, toSrt, translateCues, ollamaRequest, unloadOllama } from './subtitles.js';
+import { assertPairedSubtitles, inspectSourceCues, inspectTranslation, guardAlignedTiming, markQualityReview } from './subtitle-quality.js';
 import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from './speakers.js';
 import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
@@ -202,8 +203,9 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   let translated;
   if (existsSync(translatedSubtitle)) {
     const stored = parseSrt(await readFile(translatedSubtitle, 'utf8'));
-    if (stored.length !== sourceCues.length) throw Error('SRT gốc và SRT tiếng Việt khác số câu; mở timeline để chỉnh trước khi lồng tiếng.');
+    if (stored.length !== sourceCues.length) throw Error('SRT gốc và SRT dịch khác số câu; cần khôi phục hoặc dịch lại.');
     translated = sourceOrder.map(item => stored[item.index]);
+    assertPairedSubtitles(sourceCues, translated);
   } else {
     progress(58, 'Ollama đang dịch gọn theo thời lượng từng câu');
     translated = await translateCues(sourceCues, { model: opts.model, source: opts.source, target: 'vi', batchSize: opts.batchSize, request: ollamaRequest, signal, fitDurations: true, after: () => unloadOllama(opts.model) });
@@ -213,6 +215,9 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   const chronological = sourceCues.map((sourceCue, index) => ({ sourceCue, translatedCue: translated[index], index })).sort((a, b) => a.sourceCue.start - b.sourceCue.start || a.sourceCue.end - b.sourceCue.end || a.index - b.index);
   sourceCues = chronological.map(item => item.sourceCue);
   translated = chronological.map(item => item.translatedCue);
+  assertPairedSubtitles(sourceCues, translated);
+  const sourceQuality = inspectSourceCues(sourceCues, opts.source);
+  const translationQuality = inspectTranslation(translated, 'vi');
   let speechSegments = [];
   let speechWords = [];
   const sourceAsrPath = resolve(workDir, 'source-asr-word-chunks.json');
@@ -233,11 +238,12 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     if (!verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
   }
   const originalMapping = mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns });
-  const alignedSourceCues = speechWords.length ? alignCuesToWords(sourceCues, { segments: speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
+  const proposedAlignment = speechWords.length ? alignCuesToWords(sourceCues, { segments: speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
+  const alignedSourceCues = guardAlignedTiming(sourceCues, proposedAlignment, { duration });
   const alignedMapping = mapCuesToSpeakers(alignedSourceCues, analysis.turns || [], { exclusiveTurns });
   const mapped = alignedMapping.map((cue, index) => chooseAlignedSpeakerCue(originalMapping[index], cue));
   const targetedReasons = new Set(['no_diarized_speech', 'low_temporal_coverage']);
-  const targetedIndices = mapped.map((cue, index) => targetedReasons.has(cue.speakerConfidenceReason) ? index : null).filter(Number.isInteger);
+  const targetedIndices = mapped.map((cue, index) => (targetedReasons.has(cue.speakerConfidenceReason) || sourceQuality[index].length) ? index : null).filter(Number.isInteger);
   const targetedReasonCounts = targetedIndices.reduce((counts, index) => {
     const reason = mapped[index].speakerConfidenceReason || 'unspecified';
     counts[reason] = (counts[reason] || 0) + 1;
@@ -335,8 +341,14 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     autoConfirmedByHybrid: 0,
     threshold: { transcript: 0.75, embedding: threshold.embedding, embeddingMargin: threshold.embeddingMargin },
   };
-  const cues = mapped.flatMap((cue, index) => splitCueAtSpeakerChanges({ ...cue, sourceText: sourceCues[index].text, text: translated[index].text }, analysis.turns || [], exclusiveTurns))
-    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const guarded = guardAlignedTiming(originalMapping, mapped, { duration });
+  const cues = guarded.flatMap((cue, index) => {
+    const timingReview = cue.timingReview || alignedSourceCues[index].timingReview;
+    const flags = [...sourceQuality[index], ...translationQuality[index].issues, ...(timingReview ? [timingReview.reason] : [])];
+    const paired = { ...cue, ...(timingReview ? { timingReview } : {}), sourceText: sourceCues[index].text, text: translated[index].text };
+    return splitCueAtSpeakerChanges(paired, analysis.turns || [], exclusiveTurns).map((part, partIndex) => markQualityReview({ ...part, sourceCueId: `source-${sourceOrder[chronological[index].index].index + 1}`, sourcePartIndex: partIndex }, flags));
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+  await atomicText(resolve(workDir, 'subtitle-quality.json'), JSON.stringify({ source: sourceQuality, translation: translationQuality, targetedAsr: targetedResults.filter(item => sourceQuality[item.index]?.length).map(item => ({sourceCueId: `source-${sourceOrder[chronological[item.index].index].index + 1}`, track:item.track, transcript:item.transcript, words:item.words})), cues: cues.filter(c => c.qualityIssues?.length).map(c => ({sourceCueId:c.sourceCueId, issues:c.qualityIssues, timingReview:c.timingReview || null})) }, null, 2), { replace: true });
   // Keep the user-facing translated SRT paired with the original SRT.
   // Splits can change cue counts; overwriting the input would break a retry.
   const alignedSubtitle = resolve(workDir, 'aligned-translated.srt');
@@ -392,7 +404,7 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
     const renderStarted = performance.now();
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
-    const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
+    const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
     await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });
     const result = await probe(temp, signal);
     if (!result.video || !result.audio || result.duration <= 0) throw Error('File lồng tiếng không hợp lệ.');
