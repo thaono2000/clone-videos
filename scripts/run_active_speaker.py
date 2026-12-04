@@ -47,16 +47,47 @@ def main() -> None:
     if subprocess.run(['git','-C',str(runtime),'rev-parse','HEAD'],capture_output=True,text=True).stdout.strip()!=PIN:
         raise SystemExit('TalkNet runtime is not at the pinned, reviewed commit.')
     media_hash=sha256(video)
-    output=(a.output or Path(str(video)+'.asd.json')).resolve()
-    workdir=(a.workdir or root/f'.download-state/dubbing/asd/{media_hash[:12]}-{start}-{a.duration}').resolve()
-    if output.exists(): raise SystemExit(f'Refusing to overwrite {output}')
+    cache_material=f'{media_hash}:{PIN}:{start}:{a.duration}:{a.device}'
+    cache_key=hashlib.sha256(cache_material.encode()).hexdigest()
+    workdir=(a.workdir or root/f'.download-state/dubbing/asd/{cache_key}').resolve()
+    output=(a.output or workdir/'result.json').resolve()
     workdir.mkdir(parents=True,exist_ok=True)
+    if output.exists():
+        try:
+            cached=json.loads(output.read_text())
+            if cached.get('cacheKey')==cache_key and cached.get('mediaSha256')==media_hash:
+                print(json.dumps({'output':str(output),'cacheHit':True,'windowCount':len(cached.get('windows',[])),'trackCount':len(cached.get('tracks',[])),'elapsedSeconds':cached.get('elapsedSeconds'),'peakRssBytes':cached.get('peakRssBytes')}))
+                return
+        except (OSError,ValueError):
+            pass
+        raise SystemExit(f'Refusing to overwrite non-matching ASD output {output}')
+    legacy=Path(str(video)+'.asd.json')
+    if a.output is None and legacy.is_file():
+        try:
+            cached=json.loads(legacy.read_text())
+            interval=cached.get('interval') or {}
+            if cached.get('mediaSha256')==media_hash and cached.get('modelRepositoryCommit')==PIN and cached.get('device')==a.device and interval.get('start')==start and interval.get('end')==start+a.duration:
+                cached['cacheKey']=cache_key
+                with output.open('x') as f: json.dump(cached,f,ensure_ascii=False,indent=2)
+                print(json.dumps({'output':str(output),'cacheHit':True,'legacyCacheImported':True,'windowCount':len(cached.get('windows',[])),'trackCount':len(cached.get('tracks',[])),'elapsedSeconds':cached.get('elapsedSeconds'),'peakRssBytes':cached.get('peakRssBytes')}))
+                return
+        except (OSError,ValueError):
+            pass
     input_dir=workdir/'input'; input_dir.mkdir(exist_ok=True)
     input_video=input_dir/'authorized-input.mp4'
     if not input_video.exists(): input_video.symlink_to(video)
     started=time.perf_counter()
     cmd=[sys.executable,'demoTalkNet.py','--videoName','authorized-input','--videoFolder',str(input_dir),'--pretrainModel',str(model),'--device',a.device,'--start',str(start),'--duration',str(a.duration),'--nDataLoaderThread','2']
-    subprocess.run(cmd,cwd=runtime,check=True)
+    child=subprocess.Popen(cmd,cwd=runtime)
+    peak_rss=0
+    while child.poll() is None:
+        try:
+            raw=subprocess.run(['ps','-o','rss=','-p',str(child.pid)],capture_output=True,text=True,check=False).stdout.strip()
+            if raw: peak_rss=max(peak_rss,int(raw)*1024)
+        except (OSError,ValueError):
+            pass
+        time.sleep(0.5)
+    if child.returncode: raise subprocess.CalledProcessError(child.returncode,cmd)
     elapsed=time.perf_counter()-started
     import numpy as np
     import pickle
@@ -76,7 +107,7 @@ def main() -> None:
         for frame,score in zip(frames[:count],probs):
             window_start=round(start+float(frame)/25,3)
             windows.append({'trackId':track_id,'start':window_start,'end':round(window_start+0.04,3),'score':round(score,5)})
-    report={'schema':1,'mediaSha256':media_hash,'trackMappings':[],'windows':windows,'model':MODEL,'modelRepositoryCommit':PIN,'scoreTransform':'sigmoid of TalkNet raw active-speaker logit','device':a.device,'interval':{'start':start,'end':start+a.duration},'elapsedSeconds':round(elapsed,3),'tracks':summaries,'anonymousPreview':str(run_dir/'pyavi/video_out.avi'),'reviewRequired':'Map anonymous face tracks to episode speakers only after human visual/audio calibration; this output never assigns identity.'}
+    report={'schema':1,'mediaSha256':media_hash,'cacheKey':cache_key,'trackMappings':[],'windows':windows,'model':MODEL,'modelRepositoryCommit':PIN,'scoreTransform':'sigmoid of TalkNet raw active-speaker logit','device':a.device,'interval':{'start':start,'end':start+a.duration},'elapsedSeconds':round(elapsed,3),'peakRssBytes':peak_rss or None,'metalPeakBytes':None,'tracks':summaries,'anonymousPreview':str(run_dir/'pyavi/video_out.avi'),'reviewRequired':'Map anonymous face tracks to episode speakers only after human visual/audio calibration; this output never assigns identity.'}
     output.parent.mkdir(parents=True,exist_ok=True)
     with output.open('x') as f: json.dump(report,f,ensure_ascii=False,indent=2)
     print(json.dumps({'output':str(output),'windowCount':len(windows),'trackCount':len(summaries),'device':a.device,'elapsedSeconds':round(elapsed,3),'preview':report['anonymousPreview']}))

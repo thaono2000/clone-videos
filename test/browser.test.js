@@ -67,3 +67,31 @@ test('Chromium offline UI: exports reviewed labels and speaker accuracy as local
   assert.equal(report.schema,'ai-video-studio/speaker-ground-truth/v1');assert.equal(report.metrics.totalCues,1);assert.equal(report.metrics.labels.no_speech,1);assert.equal(report.cues[0].humanLabel,'no_speech');assert.deepEqual(errors,[]);
  }finally{await browser.close();}
 });
+
+test('Chromium offline UI: unified episode review shows ASR/V2 and submits sourceCueId import plus ASD calibration', {skip:!enabled,timeout:20000},async()=>{
+ const {openBrowser}=await import('../src/browser.js');const {browser,context}=await openBrowser(true);
+ try{
+  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const html=readFileSync(new URL('../web/index.html',import.meta.url),'utf8').replace(/<script[^>]*><\/script>/g,'').replace(/<link[^>]*>/g,'');await page.setContent(html);
+  await page.evaluate(()=>{
+   const media={id:'Imported/episode.mp4',name:'episode.mp4',folder:'Imported',size:1200,original:true,translated:true,soft:false,burn:false,dub:false};
+   const job={id:'job-review',media:media.id,kind:'dub-auto',status:'needs_review',stage:'needs_review',percent:100,detail:'Review',tts:'voxcpm2',ttsMode:'fast'};
+   const cue={cueId:'cue-0',sourceCueId:'source-1',originalIndex:0,start:1,end:2,speakerId:'SPEAKER_00',modelSuggestedSpeakerId:'SPEAKER_00',speakerConfidenceStatus:'MEDIUM_CONFIDENCE',confidence:.6,sourceText:'你好',text:'Xin chào',qualityIssues:['dense_translation_review'],asrEvidence:{source:[{start:1,end:2,transcript:'你好'}],vocals:[{start:1,end:2,transcript:'你好'}]},translationProposal:{sourceCueId:'source-1',split:false,applicable:true,timestampMatches:false,reasons:['timestamp_mismatch_review'],segments:[{start:1.3,end:2,text:'Chào bạn'}]}};
+   const review={job,seriesId:'series',speakers:[{speakerId:'SPEAKER_00',turnCount:1,reference:null,candidates:[],matches:[],assignment:{status:'needs_review'}}],turns:[],cues:[cue],profiles:[],preflight:{total:1,pendingQuality:1,unmapped:0,lowConfidence:1,translationCandidates:1},auditSummary:{sourceCount:137,translatedCount:111,lowCoverage:43,changedLegacyContent:28,repeatedAsr:4,timingProposals:28,changedTranslationDraft:15,denseTranslationDraft:19},auditRows:[{oldId:1,start:0,end:1,text:'旧句',newIds:[1],coverage:1,textContained:false,status:'changed_text_review'}],sourceFlags:[{id:33,issues:['repeated_asr_run'],start:1,end:2,text:'看够了'}],translationReview:{status:'available',changedCount:15,remainingDenseReviewCount:19},activeSpeakerReview:{available:true,previewAvailable:false,interval:{start:20,end:75},model:'TalkNet-ASD',calibrations:{},tracks:[{trackId:'face-track-0001',cues:[{sourceCueId:'source-1',start:1,end:2,coverage:.9,diarizationSpeaker:'SPEAKER_00',sourceText:'你好'}]}]}};
+   window.__calls=[];window.fetch=async(url,opts)=>{const path=String(url),body=opts?.body?JSON.parse(opts.body):null;window.__calls.push({path,body});const data=path.endsWith('/session')?{token:'fixture'}:path.endsWith('/studio/state')?{root:'/fixture',library:[media],jobs:[job]}:path.includes('/studio/speakers?')||path.endsWith('/studio/translation-review/import')||path.endsWith('/studio/speakers/calibrate')?review:path.endsWith('/state')?{root:'/fixture',phase:'idle',jobs:[]}:{};return {ok:true,json:async()=>data};};
+  });
+  await page.addScriptTag({content:readFileSync(new URL('../web/app.js',import.meta.url),'utf8')});await page.addScriptTag({content:readFileSync(new URL('../web/studio.js',import.meta.url),'utf8')});
+  await page.locator('[data-view="studio"]').click();await page.getByRole('button',{name:'Duyệt speaker',exact:true}).click();await page.locator('#speakerReviewPanel:not([hidden])').waitFor();
+  assert.match(await page.locator('#episodeReviewSummary').textContent(),/137.*111.*43.*28.*4.*28/);assert.match(await page.locator('#translationReviewImportStatus').textContent(),/15 cue đổi/);
+  await page.locator('.legacy-review summary').click();assert.match(await page.locator('#legacyCueReviewRows').textContent(),/ASR lặp \(1\).*Cue cũ 1/s);assert.match(await page.locator('#legacyAuditFilter option[value="repeated_asr_run"]').textContent(),/1/);
+  assert.match(await page.locator('#dubTimeline').textContent(),/ASR gốc: 你好.*ASR vocals: 你好/s);assert.equal(await page.locator('[data-field="sourceText"]').inputValue(),'你好');
+  await page.getByRole('button',{name:'Dùng bản dịch V2'}).click();assert.equal(await page.locator('[data-field="text"]').inputValue(),'Chào bạn');assert.equal(await page.locator('[data-field="end"]').inputValue(),'2');assert.equal(await page.locator('[data-field="qualityReviewed"]').isVisible(),true);
+  await page.locator('#aiAuthorized').check();
+  await page.locator('#translationReviewFile').setInputFiles({name:'review-v2.srt',mimeType:'text/plain',buffer:Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nChào bạn')});
+  await page.waitForFunction(()=>window.__calls.some(call=>call.path.endsWith('/studio/translation-review/import')));
+  const importCall=await page.evaluate(()=>window.__calls.find(call=>call.path.endsWith('/studio/translation-review/import')));assert.equal(importCall.body.cues[0].sourceCueId,'source-1');
+  const card=page.locator('.calibration-track').first();await card.locator('[data-field="calibrationSpeaker"]').selectOption('SPEAKER_00');await card.locator('[data-field="confirmVisualMatch"]').check();await page.locator('#saveAsdCalibration').click();
+  await page.waitForFunction(()=>window.__calls.some(call=>call.path.endsWith('/studio/speakers/calibrate')));
+  const calibration=await page.evaluate(()=>window.__calls.find(call=>call.path.endsWith('/studio/speakers/calibrate')));assert.equal(calibration.body.items[0].trackId,'face-track-0001');assert.equal(calibration.body.items[0].sourceCueId,'source-1');assert.deepEqual(errors,[]);
+ }finally{await browser.close();}
+});

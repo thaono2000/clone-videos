@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 export const isNoSpeech = c => c.groundTruthReviewed === true && c.groundTruthStatus === 'no_speech';
 const norm = s => String(s ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
 const valid = c => Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end > c.start;
+const sourceIdFor = (cue, index) => String(cue.sourceCueId || `source-${index + 1}`);
 export const spokenUnits = s => String(s ?? '').trim().split(/\s+/u).filter(x=>/[\p{L}\p{N}]/u.test(x)).length;
 // Intersections are unioned so overlapping new cues do not inflate coverage.
 export function intervalCoverage(cue, others) {
@@ -19,6 +20,57 @@ export function compareCueVersions(before, after) {
     return {oldId:i+1,start:c.start,end:c.end,text:c.text,newIds:hits.map(h=>h.j+1),coverage:Number(coverage.toFixed(4)),textContained:Boolean(text&&joined.includes(text)),status:coverage<0.5?'low_coverage_review':text&&joined.includes(text)?'text_and_time_candidate':'changed_text_review'};
   });
   return {oldCount:before.length,newCount:after.length,netCountChange:after.length-before.length,lowCoverage:rows.filter(r=>r.status==='low_coverage_review').length,rows,interpretation:'Temporal/text comparison only. Neither missing coverage nor repeated ASR proves no speech.'};
+}
+// Validate a review translation by stable source cue identity. Candidate times
+// are retained for review; they never overwrite the source timeline here.
+export function validateTranslationReviewImport(sourceCues, input, duration, toleranceSeconds = 0.15) {
+  if (!Array.isArray(sourceCues) || !Array.isArray(input) || input.length !== sourceCues.length || input.length > 20000) {
+    throw Error('Bản review phải có đúng một nhóm cho mỗi sourceCueId; có thể đã thiếu, gộp hoặc tách cue.');
+  }
+  const sources = new Map(sourceCues.map((cue, index) => [sourceIdFor(cue, index), cue]));
+  if (sources.size !== sourceCues.length) throw Error('sourceCueId trong checkpoint bị trùng.');
+  const seen = new Set();
+  const cleanText = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 4000;
+  return input.map(group => {
+    if (!group || typeof group.sourceCueId !== 'string' || !sources.has(group.sourceCueId) || seen.has(group.sourceCueId)) {
+      throw Error('Bản review có sourceCueId không hợp lệ hoặc bị trùng.');
+    }
+    seen.add(group.sourceCueId);
+    const parent = sources.get(group.sourceCueId);
+    const segments = Array.isArray(group.segments) ? group.segments : [group];
+    if (!segments.length || segments.length > 20) throw Error(`Số đoạn tách không hợp lệ tại ${group.sourceCueId}.`);
+    const split = segments.length > 1;
+    let previousEnd = -Infinity;
+    const normalized = segments.map((segment, index) => {
+      const start = Number(segment.start), end = Number(segment.end), sourceText = String(segment.sourceText ?? '');
+      const text = String(segment.text ?? '').trim();
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > duration || !cleanText(text) || sourceText.length > 4000) {
+        throw Error(`Timestamp hoặc nội dung không hợp lệ tại ${group.sourceCueId}, đoạn ${index + 1}.`);
+      }
+      if (start < previousEnd - 0.02) throw Error(`Các đoạn tách chồng lấn hoặc sai thứ tự tại ${group.sourceCueId}.`);
+      previousEnd = end;
+      return { start, end, sourceText, text };
+    });
+    const sourceCoverageMatches = !split || normalized.every(x => x.sourceText.trim()) &&
+      norm(normalized.map(x => x.sourceText).join('')) === norm(parent.sourceText ?? '');
+    const withinParent = normalized.every(x => x.start >= Number(parent.start) - toleranceSeconds && x.end <= Number(parent.end) + toleranceSeconds);
+    const timestampMatches = !split && Math.abs(normalized[0].start - Number(parent.start)) <= toleranceSeconds &&
+      Math.abs(normalized[0].end - Number(parent.end)) <= toleranceSeconds;
+    const reasons = [];
+    if (split && !sourceCoverageMatches) reasons.push('split_source_coverage_mismatch');
+    if (split && !withinParent) reasons.push('split_timestamp_outside_source');
+    if (!split && !timestampMatches) reasons.push('timestamp_mismatch_review');
+    return {
+      sourceCueId: group.sourceCueId,
+      segments: normalized,
+      split,
+      sourceCoverageMatches,
+      withinParent,
+      timestampMatches,
+      applicable: !split || (sourceCoverageMatches && withinParent),
+      reasons,
+    };
+  });
 }
 // A speaker confirmation cannot acknowledge unrelated transcript/translation/timing defects.
 export function qualityPending(c){return !isNoSpeech(c)&&Array.isArray(c.qualityIssues)&&c.qualityIssues.length>0&&c.qualityReviewed!==true;}
