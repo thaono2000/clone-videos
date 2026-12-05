@@ -218,6 +218,7 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     assert.equal(savedTimeline.cues[0].speakerConfidenceStatus, 'HIGH_CONFIDENCE');
     await assert.rejects(() => studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues.map(cue => ({ ...cue, groundTruthReviewed: true, groundTruthStatus: 'pending' })) }), /Nhãn ground truth/);
     assert.match(savedTimeline.job.detail, /Đã xác nhận speaker cho 1 câu/);
+    assert.throws(() => studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id }), /chưa được ghép với voice profile/);
     assert.equal(readFileSync(translatedSrt, 'utf8'), translatedBefore);
     const alignedSrt = join(root, '.download-state', 'dubbing', 'jobs', id, 'aligned-translated.srt');
     assert.match(readFileSync(alignedSrt, 'utf8'), /Xin chào/);
@@ -258,5 +259,117 @@ test('automatic multi-speaker review, preview, generation, single-cue regenerati
     assert.throws(() => studio.safeVoicePreview(profileId), /không còn được duyệt/);
     assert.equal(existsSync(join(cache, `${profileId}-old.wav`)), false);
     assert.deepEqual(readFileSync(input), originalBytes);
+  } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('review drafts persist separately, split translation import stays keyed to immutable source cue IDs', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-review-draft-'));
+  const input = video(root), translatedSrt = input + '.translated.srt';
+  writeFileSync(translatedSrt, 'original-translated-srt');
+  let db;
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => {
+      mkdirSync(workDir, { recursive: true });
+      return { workDir, duration: 2, sourceAudio: '', vocalsAudio: '', backgroundAudio: '', verifiedEngines: [],
+        speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 2, candidates: [], embedding: null }],
+        cues: [
+          { start: .1, end: 1.2, speakerId: 'SPEAKER_00', speakerConfidenceStatus: 'MEDIUM_CONFIDENCE', sourceCueId: 'source-1', sourceText: '你好', text: 'Xin chào' },
+          { start: 1.25, end: 1.9, speakerId: 'SPEAKER_00', speakerConfidenceStatus: 'HIGH_CONFIDENCE', sourceCueId: 'source-2', sourceText: '再见', text: 'Tạm biệt' },
+        ] };
+    },
+  });
+  try {
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    await waitFor(studio, id, ['needs_review']);
+    const original = studio.getSpeakerReview(id), draft = original.cues.map(cue => ({ ...cue }));
+    draft[0].text = 'Xin chào bạn'; draft[0].start = .15; draft[1].text = 'Tạm biệt nhé';
+    let saved = studio.saveReviewDraft({ jobId: id, cues: draft });
+    assert.equal(saved.cues[0].text, 'Xin chào bạn');
+    db = new DatabaseSync(join(root, '.download-state/studio.sqlite'));
+    let checkpoint = JSON.parse(db.prepare('SELECT checkpoint FROM studio_jobs WHERE id=?').get(id).checkpoint);
+    assert.equal(checkpoint.cues[0].text, 'Xin chào');
+    assert.equal(checkpoint.reviewDraft.cues[0].text, 'Xin chào bạn');
+    assert.equal(checkpoint.reviewDraft.cues[1].text, 'Tạm biệt nhé');
+
+    const split = [
+      { ...saved.cues[0], cueId: 'cue-0:split-0', originalIndex: 0, start: .15, end: .65, sourceText: '你', text: 'Chào', translationSplit: true },
+      { ...saved.cues[0], cueId: 'cue-0:split-1', originalIndex: 0, start: .65, end: 1.2, sourceText: '好', text: 'bạn', translationSplit: true },
+      { ...saved.cues[1], originalIndex: 1 },
+    ];
+    saved = await studio.saveTimeline({ authorized: true, jobId: id, cues: split });
+    assert.equal(saved.cues.length, 3);
+    assert.ok(saved.timelineUpdatedAt);
+    assert.equal(saved.cues[2].text, 'Tạm biệt nhé');
+    assert.equal(readFileSync(translatedSrt, 'utf8'), 'original-translated-srt');
+    checkpoint = JSON.parse(db.prepare('SELECT checkpoint FROM studio_jobs WHERE id=?').get(id).checkpoint);
+    assert.equal(checkpoint.sourceCueIndex.length, 2);
+    assert.equal(checkpoint.sourceCueIndex[0].sourceText, '你好');
+    assert.equal(checkpoint.cues[0].evaluationBaseline.sourceText, '你好');
+
+    const imported = studio.importTranslationReview({ authorized: true, jobId: id, cues: [
+      { sourceCueId: 'source-1', segments: [{ start: .1, end: 1.2, text: 'Xin chào nha' }] },
+      { sourceCueId: 'source-2', segments: [{ start: 1.25, end: 1.9, text: 'Gặp lại' }] },
+    ] });
+    assert.equal(imported.cues.length, 3);
+    assert.ok(imported.cues.slice(0, 2).every(cue => cue.translationProposal?.sourceCueId === 'source-1'));
+    assert.equal(imported.cues[2].translationProposal?.sourceCueId, 'source-2');
+  } finally { db?.close(); await studio.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('failed dubbing generation resumes from the reviewed checkpoint without reanalysis', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-dub-resume-'));
+  const input = video(root); let attempts = 0, prepared = 0;
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => {
+      prepared++; mkdirSync(workDir, { recursive: true });
+      return { workDir, duration: 2, sourceAudio: '', vocalsAudio: '', backgroundAudio: '', verifiedEngines: [],
+        speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 0, candidates: [], embedding: null }],
+        cues: [{ start: 0, end: 1, speakerId: null, sourceCueId: 'source-1', sourceText: '', text: '[Nhạc nền] / no speech' }] };
+    },
+    generateAutomaticDub: async (_file, output) => {
+      attempts++;
+      if (attempts === 1) throw Error('temporary local TTS failure');
+      writeFileSync(output, 'resumed-dub');
+    },
+  });
+  try {
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    await waitFor(studio, id, ['needs_review']);
+    const review = studio.getSpeakerReview(id);
+    await studio.saveTimeline({ authorized: true, jobId: id, cues: review.cues.map(cue => ({ ...cue, groundTruthReviewed: true, groundTruthStatus: 'no_speech' })) });
+    studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id });
+    const failed = await waitFor(studio, id, ['needs_review']);
+    assert.match(failed.detail, /temporary local TTS failure/);
+    assert.equal(prepared, 1);
+    studio.continueDub({ authorized: true, voiceAuthorized: true, jobId: id });
+    assert.equal((await waitFor(studio, id, ['done'])).status, 'done');
+    assert.equal(attempts, 2); assert.equal(prepared, 1);
+    assert.equal(readFileSync(input + '.studio-dub.mp4', 'utf8'), 'resumed-dub');
+  } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('audio preview refuses to label source audio as a missing Demucs vocals stem', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-cue-preview-'));
+  video(root);
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _original, _translated, _opts, { workDir }) => {
+      mkdirSync(workDir, { recursive: true });
+      const sourceAudio = join(workDir, 'source.wav');
+      const generated = spawnSync('ffmpeg', ['-v','error','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','2','-c:a','pcm_s16le',sourceAudio]);
+      assert.equal(generated.status, 0, generated.stderr?.toString());
+      return { workDir, duration: 2, sourceAudio, vocalsAudio: null, backgroundAudio: '', verifiedEngines: [],
+        speakers: [{ speaker_id: 'SPEAKER_00', turn_count: 1, candidates: [] }],
+        cues: [{ start: .2, end: 1, speakerId: 'SPEAKER_00', sourceCueId: 'source-1', sourceText: '你好', text: 'Xin chào' }] };
+    },
+  });
+  try {
+    const { id } = studio.enqueue({ authorized: true, media: 'episode-01.mp4', kind: 'dub-auto' });
+    await waitFor(studio, id, ['needs_review']);
+    const sourcePreview = await studio.getCueAudio(id, 0, .3, .7, 'source');
+    assert.equal(existsSync(sourcePreview), true);
+    await assert.rejects(() => studio.getCueAudio(id, 0, .3, .7, 'vocals'), /Không có audio Demucs vocals/);
   } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,36 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { originalPrediction, evaluationBaseline, baselineMatches, editedMapping, isNoSpeech, validateTimelineIdentity } from '../src/review-integrity.js';
-const status = c => c.speakerConfidenceStatus || 'LOW_CONFIDENCE';
-const cue = {cueId:'cue-0',start:1,end:2,sourceText:'你好',speakerId:'A',speakerConfidenceStatus:'HIGH_CONFIDENCE'};
-test('explicit null model prediction survives human corrections',()=>{
- const c={...cue,modelSuggestedSpeakerId:null,modelConfidenceStatus:'LOW_CONFIDENCE'};
- assert.equal(originalPrediction(c,status).modelSuggestedSpeakerId,null);
- assert.equal(evaluationBaseline(c,0,status).modelSuggestedSpeakerId,null);
+import { mergeReviewDraft, reviewDraftIssues, validateReviewDraft, validateTimelineReview } from '../src/review-integrity.js';
+
+const base = [
+  { cueId: 'cue-0', sourceCueId: 'source-1', start: 0, end: 1, sourceText: '你好', text: 'Xin chào', speakerId: 'SPEAKER_00', evaluationBaseline: { cueId: 'cue-0', start: 0, end: 1, sourceText: '你好', modelSuggestedSpeakerId: 'SPEAKER_00' } },
+  { cueId: 'cue-1', sourceCueId: 'source-2', start: 2, end: 3, sourceText: '再见', text: 'Tạm biệt', speakerId: 'SPEAKER_00', evaluationBaseline: { cueId: 'cue-1', start: 2, end: 3, sourceText: '再见', modelSuggestedSpeakerId: 'SPEAKER_00' } },
+];
+const draft = () => base.map((cue, originalIndex) => ({ ...cue, originalIndex, speakerConfirmed: false, groundTruthReviewed: false, groundTruthStatus: 'pending' }));
+
+test('review draft is keyed by stable cue ID and preserves the immutable ground truth baseline', () => {
+  const cues = draft(); cues[1].text = 'Tạm biệt nhé';
+  const normalized = validateReviewDraft(base, cues, 4, ['SPEAKER_00']);
+  const merged = mergeReviewDraft(base, normalized);
+  assert.equal(merged[1].text, 'Tạm biệt nhé');
+  assert.deepEqual(merged[1].evaluationBaseline, base[1].evaluationBaseline);
+  assert.deepEqual(merged.map(cue => cue.cueId), ['cue-0', 'cue-1']);
 });
-test('changing HIGH speaker or timestamps requires explicit confirmation',()=>{
- assert.equal(editedMapping(cue,{...cue,speakerId:'B'},status).speakerConfidenceStatus,'LOW_CONFIDENCE');
- assert.equal(editedMapping(cue,{...cue,start:1.1},status).speakerConfidenceStatus,'LOW_CONFIDENCE');
- assert.equal(editedMapping(cue,cue,status).speakerConfidenceStatus,'HIGH_CONFIDENCE');
- assert.equal(editedMapping(cue,{...cue,speakerId:'B',speakerConfirmed:true},status).speakerConfidenceStatus,'MANUALLY_CONFIRMED');
+
+test('timeline finalization rejects newly introduced overlap unless both cues explicitly confirm it', () => {
+  const cues = draft(); cues[0].end = 2.4; cues[1].start = 2.2;
+  assert.ok(reviewDraftIssues(base, cues, 4, ['SPEAKER_00']).some(issue => issue.reason === 'new_overlap_needs_confirmation'));
+  cues[0].overlapConfirmed = true; cues[1].overlapConfirmed = true;
+  assert.equal(validateTimelineReview(base, cues, 4, ['SPEAKER_00']).length, 2);
 });
-test('removing confirmation invalidates manually confirmed cue',()=>{
- assert.equal(editedMapping({...cue,speakerConfidenceStatus:'MANUALLY_CONFIRMED'},{...cue,speakerConfirmed:false},status).speakerConfidenceStatus,'LOW_CONFIDENCE');
+
+test('translation split validates source coverage, retains sibling drafts, and rejects missing parent cues', () => {
+  const cues = draft(); cues[0] = { ...cues[0], cueId: 'cue-0:split-0', start: 0, end: 0.45, sourceText: '你', text: 'Cậu', translationSplit: true };
+  cues.splice(1, 0, { ...draft()[0], cueId: 'cue-0:split-1', start: 0.45, end: 1, sourceText: '好', text: 'ơi', translationSplit: true });
+  const withSecond = cues.at(-1); withSecond.text = 'Tạm biệt đã sửa';
+  assert.equal(validateReviewDraft(base, cues, 4, ['SPEAKER_00']).length, 3);
+  assert.throws(() => validateReviewDraft(base, cues.slice(0, 2), 4, ['SPEAKER_00']), /original_cue_missing/);
 });
-test('evaluation baseline survives split and timestamp edits',()=>{
- const b=evaluationBaseline(cue,0,status);
- assert.equal(baselineMatches(cue,b),true);
- assert.equal(baselineMatches({...cue,start:1.1},b),false);
- assert.equal(baselineMatches({...cue,cueId:'cue-0:split-0'},b),false);
- assert.equal(evaluationBaseline({...cue,evaluationBaseline:b,speakerId:'B'},0,status),b);
-});
-test('only reviewed no-speech may skip synthesis',()=>{
- assert.equal(isNoSpeech({groundTruthReviewed:true,groundTruthStatus:'no_speech'}),true);
- assert.equal(isNoSpeech({groundTruthReviewed:false,groundTruthStatus:'no_speech'}),false);
-});
-test('timeline rejects missing and duplicate original cues but permits explicit splits',()=>{
- const cues=[cue,{...cue,cueId:'cue-1'}];
- assert.throws(()=>validateTimelineIdentity(cues,[{originalIndex:0,cueId:'cue-0'}]),/thiếu/);
- assert.throws(()=>validateTimelineIdentity(cues,[{originalIndex:0,cueId:'cue-0'},{originalIndex:0,cueId:'cue-0'}]),/trùng/);
- assert.doesNotThrow(()=>validateTimelineIdentity(cues,[{originalIndex:0,cueId:'cue-0:split-0'},{originalIndex:0,cueId:'cue-0:split-1'},{originalIndex:1,cueId:'cue-1'}]));
+
+test('new missed-speech cue requires stable new IDs and user-reviewed ASR evidence', () => {
+  const cues = draft(); cues.push({ cueId: 'cue-added-abc', sourceCueId: 'source-added-abc', originalIndex: null, isDraftNew: true, start: 3.1, end: 3.8, sourceText: '真的嗎', text: 'Thật sao?', speakerId: null, draftEvidence: { reviewed: true, sourceTranscript: '真的嗎', vocalsTranscript: '' } });
+  assert.equal(validateReviewDraft(base, cues, 4, ['SPEAKER_00']).length, 3);
+  cues[2].draftEvidence.reviewed = false;
+  assert.throws(() => validateReviewDraft(base, cues, 4, ['SPEAKER_00']), /new_cue_needs_heard_asr_evidence/);
 });
