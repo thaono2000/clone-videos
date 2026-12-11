@@ -29,3 +29,5 @@ This starts Node on 4174 and exposes the gateway on 4173. Stop any existing stud
     cargo run --manifest-path native/desktop/Cargo.toml
 
 This opens the existing UI in a native Tauri window; start the gateway first. Both prototypes require build/test and API parity verification. The desktop is not a standalone bundled release. Full backend migration needs native job/storage/download implementations, a schema migration plan, API contract tests, cancellation/shutdown parity, and installer testing. Do not run two services on the same SQLite root.
+
+CPU normalization overlaps GPU inference using a bounded two-thread pool (up to four outstanding results); all futures are checked before fitting. Metrics sum CPU normalization task wall times and therefore are not additive to inference wall time.

@@ -280,9 +280,9 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
  }
  async function renameProfile(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const name=String(b.characterName||'').trim().slice(0,100);db.prepare("UPDATE voice_profiles SET character_name=?,updated_at=? WHERE id=? AND series_id=? AND consent_status='approved'").run(name,new Date().toISOString(),String(b.profileId||''),seriesId(b.media));return voiceLibrary(b.media);}
  async function revokeProfile(b){
-   stopVoiceWorker();
   if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');
   const row=db.prepare("SELECT * FROM voice_profiles WHERE id=? AND series_id=? AND consent_status='approved'").get(String(b.profileId||''),seriesId(b.media));if(!row)throw Error('Không tìm thấy voice profile.');
+  if(!active&&!voicePreviewPending)stopVoiceWorker();
   const affectedMedia=db.prepare('SELECT DISTINCT media FROM studio_speaker_assignments WHERE profile_id=?').all(row.id).map(item=>item.media),now=new Date().toISOString();
   db.prepare("UPDATE voice_profiles SET consent_status='revoked',updated_at=? WHERE id=?").run(now,row.id);
   db.prepare("UPDATE studio_speaker_assignments SET profile_id=NULL,status='needs_review',score=NULL WHERE profile_id=?").run(row.id);

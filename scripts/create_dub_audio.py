@@ -216,6 +216,19 @@ class ModelStore:
             sys.modules["mlx.core"].metal.clear_cache()
 
 
+def normalize_cache(ffmpeg, raw_path, cache_path):
+    started = time.perf_counter()
+    cache_tmp = cache_path.with_name(cache_path.stem + f'.{os.getpid()}.part.wav')
+    try:
+        run([ffmpeg, '-nostdin', '-y', '-v', 'error', '-i', str(raw_path), '-ac', '1', '-ar', str(RATE), '-c:a', 'pcm_s16le', str(cache_tmp)])
+        if not read_clip(cache_tmp):
+            raise RuntimeError('VoxCPM2 returned an empty segment.')
+        os.replace(cache_tmp, cache_path)
+        return time.perf_counter() - started
+    finally:
+        cache_tmp.unlink(missing_ok=True)
+
+
 def main():
     if len(sys.argv) != 4:
         raise RuntimeError("Thiếu đường dẫn dữ liệu lồng tiếng.")
@@ -358,6 +371,8 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                 synthesis_seconds = 0.0
                 normalization_seconds = 0.0
                 generated_paths = set()
+                normalization_pool = ThreadPoolExecutor(max_workers=2)
+                normalization_futures = []
                 try:
                     for task in pending:
                         index = task['index']
@@ -384,18 +399,14 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                             if not raw_path.is_file() or raw_path.stat().st_size <= 44:
                                 raise RuntimeError("VoxCPM2 returned an empty segment.")
                             if task['cache']:
-                                cache_tmp = task['cache'].with_name(task['cache'].stem + f".{os.getpid()}.part.wav")
-                                try:
-                                    normalization_started = time.perf_counter()
-                                    run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(raw_path), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(cache_tmp)])
-                                    if not read_clip(cache_tmp):
-                                        raise RuntimeError("VoxCPM2 returned an empty segment.")
-                                    os.replace(cache_tmp, task['cache'])
-                                    task['audio_path'] = task['cache']
-                                    generated_paths.add(task['cache'])
-                                    normalization_seconds += time.perf_counter() - normalization_started
-                                finally:
-                                    cache_tmp.unlink(missing_ok=True)
+                                # Overlap CPU resampling with the next GPU generation.
+                                # Limit the queue so raw files and memory do not grow unchecked.
+                                if len(normalization_futures) >= 4:
+                                    normalization_seconds += normalization_futures.pop(0).result()
+                                normalization_futures.append(normalization_pool.submit(
+                                    normalize_cache, ffmpeg, raw_path, task['cache']))
+                                task['audio_path'] = task['cache']
+                                generated_paths.add(task['cache'])
                             else:
                                 task['audio_path'] = raw_path
                             group_calls += 1
@@ -405,7 +416,10 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                             raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index} bằng {model_name}.") from error
                         completed += 1
                         print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
+                    for future in normalization_futures:
+                        normalization_seconds += future.result()
                 finally:
+                    normalization_pool.shutdown(wait=True, cancel_futures=True)
                     metal_peak = int(mx.get_peak_memory())
                     del model_instance
                     if model_store is None:
@@ -418,6 +432,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                     'generation_seconds': round(time.perf_counter() - generation_started, 3),
                     'synthesis_seconds': round(synthesis_seconds, 3),
                     'normalization_seconds': round(normalization_seconds, 3),
+                    'normalization_overlaps_inference': True,
                     'generation_calls': group_calls, 'inference_timesteps': sorted({t['config']['inference_timesteps'] for t in group}),
                     'cfg_values': sorted({t['config']['cfg_value'] for t in group}), 'metal_peak_bytes': metal_peak,
                 })

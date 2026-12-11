@@ -32,7 +32,9 @@
     "dub:benchmark": ".voxcpm-venv/bin/python scripts/benchmark_clone.py",
     "dub:score": "python3 scripts/score_clone_benchmark.py",
     "web:warm": "STUDIO_PERSISTENT_VOICE=1 STUDIO_VOICE_KEEP_DURING_ASR=1 node src/web-server.js",
-    "dub:benchmark:native": "python3 scripts/benchmark_native.py"
+    "dub:benchmark:native": "python3 scripts/benchmark_native.py",
+    "web:rust": "cargo run --release --manifest-path native/core/Cargo.toml",
+    "desktop": "cargo run --manifest-path native/desktop/Cargo.toml"
   },
   "dependencies": {
     "playwright": "^1.56.1"
