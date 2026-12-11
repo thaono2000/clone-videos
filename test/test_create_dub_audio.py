@@ -1,5 +1,9 @@
 import importlib.util
 import unittest
+import array
+import os
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('create_dub_audio', Path(__file__).resolve().parents[1] / 'scripts' / 'create_dub_audio.py')
@@ -39,6 +43,34 @@ class CreateDubAudioTest(unittest.TestCase):
         speech, skipped = dub.filter_confirmed_non_speech(cues, 2)
         self.assertEqual([cue['text'] for cue in speech], ['Xin chào', 'Caption maybe speech'])
         self.assertEqual(skipped, 3)
+
+
+    def test_mixer_python_default_and_native_failure_preserves_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "track.wav"
+            clips = [(0, array.array("h", [1000, -1000]))]
+            with patch.dict(os.environ, {"STUDIO_RUST_MIXER": ""}):
+                self.assertEqual(dub.write_track_selected(output, clips, 0.01), "python")
+            original = output.read_bytes()
+            with patch.dict(os.environ, {"STUDIO_RUST_MIXER": str(Path(folder) / "missing")}):
+                with self.assertRaises(OSError):
+                    dub.write_track_selected(output, clips, 0.01)
+            self.assertEqual(output.read_bytes(), original)
+
+    @unittest.skipUnless(os.environ.get("STUDIO_RUST_MIXER"), "Rust mixer not configured")
+    def test_rust_mixer_matches_reference_pcm(self):
+        clips = [
+            (0.0001, array.array("h", [1000, -1000, 32767, -32768])),
+            (0.000125, array.array("h", [2000, -2000])),
+            (0.9999, array.array("h", [101] * 20)),
+            (2.0, array.array("h", [500])),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            py = Path(folder) / "python.wav"
+            rust = Path(folder) / "rust.wav"
+            dub.write_track(py, clips, 1.0001)
+            self.assertEqual(dub.write_track_selected(rust, clips, 1.0001), "rust")
+            self.assertEqual(py.read_bytes(), rust.read_bytes())
 
 
 if __name__ == '__main__':

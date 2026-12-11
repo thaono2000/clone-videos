@@ -9,6 +9,7 @@ import platform
 import resource
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import time
@@ -77,6 +78,40 @@ def write_track(path, clips, duration):
             if sys.byteorder != "little":
                 stereo.byteswap()
             output.writeframesraw(stereo.tobytes())
+
+
+def write_track_selected(path, clips, duration):
+    """Use the opt-in Rust mixer; never silently fall back after a native error."""
+    binary = os.environ.get("STUDIO_RUST_MIXER")
+    if not binary:
+        write_track(path, clips, duration)
+        return "python"
+    frames = max(1, math.ceil(duration * RATE))
+    # Wire format: magic, frame count, clip count, then start/count/PCM16LE.
+    # Keep the output temporary on the same filesystem for an atomic publish.
+    path = Path(path)
+    with tempfile.TemporaryDirectory(prefix=".studio-mix-", dir=path.parent) as temp:
+        manifest = Path(temp) / "clips.bin"
+        output = Path(temp) / "track.wav"
+        with manifest.open("wb") as stream:
+            stream.write(struct.pack("<8sQQ", b"STMX0001", frames, len(clips)))
+            for start, samples in clips:
+                first = max(0, round(start * RATE))
+                stream.write(struct.pack("<QQ", first, len(samples)))
+                if sys.byteorder != "little":
+                    samples = array.array("h", samples)
+                    samples.byteswap()
+                stream.write(samples.tobytes())
+        result = subprocess.run([binary, str(manifest), str(output)], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"Rust audio mixer failed: {result.stderr[-1000:]}")
+        with wave.open(str(output), "rb") as audio:
+            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) != (2, 2, RATE, frames):
+                raise RuntimeError("Rust audio mixer returned an invalid WAV.")
+        if output.stat().st_size != 44 + frames * 4:
+            raise RuntimeError("Rust audio mixer returned an incomplete WAV.")
+        os.replace(output, path)
+    return "rust"
 
 
 def crossfade(samples, fade_frames=720):
@@ -190,6 +225,7 @@ def main():
         say = None
 
     audits = {}
+    reference_hashes = {}
     tasks = []
     for index, cue in enumerate(cues, start=1):
         text = str(cue.get("text", "")).strip()
@@ -211,7 +247,10 @@ def main():
             raise RuntimeError("Có câu thoại chưa ánh xạ tới voice profile đã duyệt hoặc thiếu reference.")
         config = model_config(profile, tts_mode)
         reference_text = str(profile["referenceText"]).strip()
-        reference_hash = file_hash(profile["referenceAudio"])
+        reference_path = str(Path(profile["referenceAudio"]).resolve())
+        if reference_path not in reference_hashes:
+            reference_hashes[reference_path] = file_hash(reference_path)
+        reference_hash = reference_hashes[reference_path]
         if profile["id"] not in audits:
             audits[profile["id"]] = {
                 "profile_id": profile["id"], "speaker_id": str(cue.get("speakerId", "")),
@@ -237,8 +276,11 @@ def main():
     if multi:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
+    preparation_seconds = time.perf_counter() - started
+    generation_stage_started = time.perf_counter()
     clips = []
     cache_hits = 0
+    deduplicated_segments = 0
     generated_segments = 0
     model_metrics = []
     models_used = []
@@ -283,27 +325,45 @@ def main():
                     raise RuntimeError(f"Không thể nạp {model_name}; không tự chuyển sang model khác.") from error
                 generation_started = time.perf_counter()
                 group_calls = 0
+                synthesis_seconds = 0.0
+                normalization_seconds = 0.0
+                generated_paths = set()
                 try:
                     for task in pending:
                         index = task['index']
                         raw_path = folder / f"{index:05d}-raw.wav"
+                        # A repeated sentence with identical model/reference/parameters
+                        # may have been generated earlier in this same group.
+                        if task['cache'] and task['cache'] in generated_paths:
+                            task['audio_path'] = task['cache']
+                            cache_hits += 1
+                            deduplicated_segments += 1
+                            audits[task['profile']['id']]['cache_hits'] += 1
+                            completed += 1
+                            print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
+                            continue
                         try:
+                            synthesis_started = time.perf_counter()
                             result = generate_clone(
                                 model_instance, task['text'], task['profile']['referenceAudio'],
                                 task['reference_text'], task['config']['inference_timesteps'],
                                 task['config']['cfg_value'],
                             )
                             audio_write(str(raw_path), result.audio, result.sample_rate)
+                            synthesis_seconds += time.perf_counter() - synthesis_started
                             if not raw_path.is_file() or raw_path.stat().st_size <= 44:
                                 raise RuntimeError("VoxCPM2 returned an empty segment.")
                             if task['cache']:
                                 cache_tmp = task['cache'].with_name(task['cache'].stem + f".{os.getpid()}.part.wav")
                                 try:
+                                    normalization_started = time.perf_counter()
                                     run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(raw_path), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(cache_tmp)])
                                     if not read_clip(cache_tmp):
                                         raise RuntimeError("VoxCPM2 returned an empty segment.")
                                     os.replace(cache_tmp, task['cache'])
                                     task['audio_path'] = task['cache']
+                                    generated_paths.add(task['cache'])
+                                    normalization_seconds += time.perf_counter() - normalization_started
                                 finally:
                                     cache_tmp.unlink(missing_ok=True)
                             else:
@@ -324,10 +384,14 @@ def main():
                 model_metrics.append({
                     'model': model_name, 'load_seconds': round(load_seconds, 3),
                     'generation_seconds': round(time.perf_counter() - generation_started, 3),
+                    'synthesis_seconds': round(synthesis_seconds, 3),
+                    'normalization_seconds': round(normalization_seconds, 3),
                     'generation_calls': group_calls, 'inference_timesteps': sorted({t['config']['inference_timesteps'] for t in group}),
                     'cfg_values': sorted({t['config']['cfg_value'] for t in group}), 'metal_peak_bytes': metal_peak,
                 })
 
+        generation_stage_seconds = time.perf_counter() - generation_stage_started
+        fitting_started = time.perf_counter()
         for task in tasks:
             index = task['index']
             cue = task['cue']
@@ -337,7 +401,7 @@ def main():
                 run([say, "-v", voice, "-r", "190", "-o", str(aiff), task['text']])
                 run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(aiff), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
             elif task.get('cache'):
-                shutil.copyfile(task['audio_path'], wav_path)
+                wav_path = task['audio_path']  # Cached PCM is already mono/48 kHz/16-bit.
             else:
                 run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(task['audio_path']), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
             samples = read_clip(wav_path)
@@ -357,7 +421,10 @@ def main():
             clips.append((task['start'], crossfade(samples)))
         if len(clips) != len(cues):
             raise RuntimeError(f"Chỉ tạo được {len(clips)}/{len(cues)} câu thoại; không xuất video thiếu câu.")
-        write_track(output_path, clips, duration)
+        fitting_seconds = time.perf_counter() - fitting_started
+        mixing_started = time.perf_counter()
+        mixer_backend = write_track_selected(output_path, clips, duration)
+        mixing_seconds = time.perf_counter() - mixing_started
     cpu_finished = resource.getrusage(resource.RUSAGE_SELF)
     peak_rss = cpu_finished.ru_maxrss
     metrics = {
@@ -373,6 +440,14 @@ def main():
         "metal_active_bytes": int(mx.metal.get_active_memory()) if mx is not None else 0,
         "generation_calls": generated_segments,
         "cache_hits": cache_hits,
+        "deduplicated_segments": deduplicated_segments,
+        "mixer_backend": mixer_backend,
+        "stage_seconds": {
+            "preparation": round(preparation_seconds, 3),
+            "generation_and_cache": round(generation_stage_seconds, 3),
+            "fit_and_fade": round(fitting_seconds, 3),
+            "mix": round(mixing_seconds, 3),
+        },
         "models_used": models_used,
         "model_metrics": model_metrics,
         "speaker_references": list(audits.values()),

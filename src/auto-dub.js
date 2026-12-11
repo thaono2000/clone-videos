@@ -413,6 +413,8 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     const voiceStarted = performance.now();
     progress(5, clone ? 'VoxCPM2 đang tạo giọng theo từng speaker' : 'Đang tạo giọng tổng hợp local (không clone)');
     await run(clone ? voicePythonPath() : dubbingPythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, voiceTrack, clone ? 'voxcpm2-multi' : 'linh'], { signal, timeout: 6 * 3600000, progress: p => progress(Math.min(70, 5 + Math.round(p)), clone ? 'VoxCPM2 đang tạo lời thoại' : 'Giọng tổng hợp local đang đọc lời thoại') });
+    const voiceSynthesisElapsedSeconds = Number(((performance.now() - voiceStarted) / 1000).toFixed(2));
+    const verificationStarted = performance.now();
     const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
     if (clone && speechCues.length && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
     voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
@@ -433,16 +435,23 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     } else voiceMetricsData.post_clone_verification = { status: speechCues.length ? 'disabled' : 'no_speech' };
     await atomicText(voiceMetrics, JSON.stringify(voiceMetricsData, null, 2), { replace: true });
     const renderStarted = performance.now();
+    const postCloneVerificationElapsedSeconds = Number(((renderStarted - verificationStarted) / 1000).toFixed(2));
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
     const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
     await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });
     const result = await probe(temp, signal);
     if (!result.video || !result.audio || result.duration <= 0 || Math.abs(result.duration - checkpoint.duration) > 0.25) throw Error('File lồng tiếng không hợp lệ hoặc lệch thời lượng.');
+    const muxElapsedSeconds = Number(((performance.now() - renderStarted) / 1000).toFixed(2));
+    const fullDecodeStarted = performance.now();
     const fullDecode = process.env.STUDIO_VERIFY_FULL_OUTPUT !== '0';
     if (fullDecode) await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-i', temp, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], { signal, timeout: 6 * 3600000 });
     checkpoint.benchmark = {
       engine: clone ? 'VoxCPM2 multi-speaker voice cloning' : 'macOS say synthetic voice (not cloned)',
       voice: voiceMetricsData,
+      voiceSynthesisElapsedSeconds,
+      postCloneVerificationElapsedSeconds,
+      muxElapsedSeconds,
+      fullDecodeElapsedSeconds: fullDecode ? Number(((performance.now() - fullDecodeStarted) / 1000).toFixed(2)) : 0,
       voiceStageElapsedSeconds: Number(((renderStarted - voiceStarted) / 1000).toFixed(2)),
       renderElapsedSeconds: Number(((performance.now() - renderStarted) / 1000).toFixed(2)),
       outputDurationSeconds: result.duration,

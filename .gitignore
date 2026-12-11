@@ -31,3 +31,5 @@ __pycache__/
 *.aif
 *.srt
 *.vtt
+
+/native/audio-mixer/target/
