@@ -1,0 +1,27 @@
+{
+  "productName": "Local AI Video Studio",
+  "version": "0.1.0",
+  "identifier": "com.localstudio.video",
+  "build": {
+    "devUrl": "http://127.0.0.1:4173",
+    "frontendDist": "../../web"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Local AI Video Studio",
+        "url": "http://127.0.0.1:4173",
+        "width": 1280,
+        "height": 800
+      }
+    ],
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

@@ -5,6 +5,7 @@ import { resolve, relative, dirname, basename, extname, isAbsolute, sep } from '
 import { randomUUID } from 'node:crypto';
 import { shortHash,safeName } from './core.js';
 import { transcribe, translate, exportVideo, dubVideo, atomicText, probe, pythonPath, dubbingPythonPath, voicePythonPath, speakerPythonPath } from './studio-engine.js';
+import { stopVoiceWorker } from './voice-worker.js';
 import { prepareAutomaticDub, generateAutomaticDub, previewAutomaticVoice, previewAutomaticVoiceCandidates } from './auto-dub.js';
 import { confidentProfileMatch, rankProfileMatches, speakerConfidenceThresholds } from './speakers.js';
 import { uniqueAutomaticMatches } from './profile-matching.js';
@@ -73,6 +74,7 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
   active.promise=Promise.resolve().then(async()=>{
    try{
     const file=mediaPath(j.media),s=subtitles(file),opts=JSON.parse(j.options),signal=controller.signal;
+    if(j.kind!=='dub-auto'||j.stage!=='generating'||opts.tts==='linh')stopVoiceWorker();
     if(j.kind==='dub-auto'){
      const output=file+'.studio-dub.mp4',series=seriesId(j.media),workDir=resolve(root,'.download-state','dubbing','jobs',j.id);
      const progress=(p,d)=>{const text=String(d||'');const stage=/Demucs/i.test(text)?'separating':/Pyannote|speaker/i.test(text)?'diarizing':/Whisper|nhận diện lời thoại/i.test(text)?'transcribing':/Ollama|dịch/i.test(text)?'translating':/VoxCPM/i.test(text)?'generating':/ghép/i.test(text)?'muxing':/âm thanh/i.test(text)?'extracting':j.stage==='generating'?'generating':'preparing';updateStage(j.id,j.stage==='generating'?'generating':stage,p,d);};
@@ -278,6 +280,7 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
  }
  async function renameProfile(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const name=String(b.characterName||'').trim().slice(0,100);db.prepare("UPDATE voice_profiles SET character_name=?,updated_at=? WHERE id=? AND series_id=? AND consent_status='approved'").run(name,new Date().toISOString(),String(b.profileId||''),seriesId(b.media));return voiceLibrary(b.media);}
  async function revokeProfile(b){
+   stopVoiceWorker();
   if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');
   const row=db.prepare("SELECT * FROM voice_profiles WHERE id=? AND series_id=? AND consent_status='approved'").get(String(b.profileId||''),seriesId(b.media));if(!row)throw Error('Không tìm thấy voice profile.');
   const affectedMedia=db.prepare('SELECT DISTINCT media FROM studio_speaker_assignments WHERE profile_id=?').all(row.id).map(item=>item.media),now=new Date().toISOString();
@@ -339,5 +342,5 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
  async function importMedia(b){if(b.authorized!==true||typeof b.path!=='string'||!isAbsolute(b.path))throw Error('Nhập đường dẫn tuyệt đối và xác nhận quyền.');const src=realpathSync(b.path);if(!statSync(src).isFile()||!videoExt.has(extname(src).toLowerCase()))throw Error('Chỉ nhập file video local.');const meta=await probe(src);if(!meta.video||meta.duration<=0)throw Error('File video không hợp lệ.');const folder=resolve(root,'Imported');mkdirSync(folder,{recursive:true});if(realpathSync(folder)!==resolve(realpathSync(root),'Imported'))throw Error('Thư mục import không hợp lệ.');const dst=resolve(folder,`${safeName(basename(src,extname(src)))}-${shortHash(src)}${extname(src).toLowerCase()}`);if(!existsSync(dst)){try{await copyFile(src,dst,1);}catch(e){if(e.code!=='EEXIST'){await unlink(dst).catch(()=>{});throw e;}}}return {id:relative(root,dst)};}
  async function saveSubtitle(b){if(b.authorized!==true)throw Error('Xác nhận quyền xử lý.');const f=mediaPath(b.media);if(!['original','translated'].includes(b.variant))throw Error('Loại phụ đề không hợp lệ.');if(db.prepare("SELECT id FROM studio_jobs WHERE media=? AND status IN ('queued','running','needs_review')").get(b.media))throw Error('Không chỉnh phụ đề khi tác vụ đang chạy hoặc cần duyệt.');const dst=subtitles(f)[b.variant];await atomicText(dst,toSrt(parseSrt(b.text)),{replace:b.replace===true});return {ok:true};}
  async function health(){return inspectAI({pythonPath:pythonPath(),dubbingPythonPath:dubbingPythonPath(),speakerPythonPath:speakerPythonPath(),voicePythonPath:voicePythonPath(),verifications:db.prepare('SELECT engine,verified_at,details FROM studio_engine_checks').all()});}
- return {snapshot,getAsset,enqueue,cancel,setQueuePaused,retry,importMedia,saveSubtitle,health,getSpeakerReview,reviewSpeaker,reviewSpeakersBulk,saveTimeline,saveReviewDraft,importTranslationReview,calibrateActiveSpeaker,safeAsdPreview,continueDub,voiceLibrary,safeCandidate,safeProfileAudio,safeVoicePreview,safeSpeakerPreview,getCueAudio,makeVoicePreview,previewSpeakerCandidate,previewSpeakerCandidates,regenerateSegment,renameProfile,revokeProfile,async subtitle(rel,variant,vtt=false){const t=await readFile(getAsset(rel,variant),'utf8');return vtt?toVtt(parseSrt(t)):t;},async close(){closing=true;if(active){active.controller.abort();await active.promise;}db.close();}};
+ return {snapshot,getAsset,enqueue,cancel,setQueuePaused,retry,importMedia,saveSubtitle,health,getSpeakerReview,reviewSpeaker,reviewSpeakersBulk,saveTimeline,saveReviewDraft,importTranslationReview,calibrateActiveSpeaker,safeAsdPreview,continueDub,voiceLibrary,safeCandidate,safeProfileAudio,safeVoicePreview,safeSpeakerPreview,getCueAudio,makeVoicePreview,previewSpeakerCandidate,previewSpeakerCandidates,regenerateSegment,renameProfile,revokeProfile,async subtitle(rel,variant,vtt=false){const t=await readFile(getAsset(rel,variant),'utf8');return vtt?toVtt(parseSrt(t)):t;},async close(){closing=true;if(active){active.controller.abort();await active.promise;}stopVoiceWorker();db.close();}};
 }

@@ -9,6 +9,7 @@ import { assertPairedSubtitles, inspectSourceCues, inspectTranslation, guardAlig
 import { pendingQuality, applyVisualEvidence } from './episode-quality.js';
 import { createReadStream } from 'node:fs';
 import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from './speakers.js';
+import { runVoice, stopVoiceWorker } from './voice-worker.js';
 import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -412,13 +413,16 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
   try {
     const voiceStarted = performance.now();
     progress(5, clone ? 'VoxCPM2 đang tạo giọng theo từng speaker' : 'Đang tạo giọng tổng hợp local (không clone)');
-    await run(clone ? voicePythonPath() : dubbingPythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, voiceTrack, clone ? 'voxcpm2-multi' : 'linh'], { signal, timeout: 6 * 3600000, progress: p => progress(Math.min(70, 5 + Math.round(p)), clone ? 'VoxCPM2 đang tạo lời thoại' : 'Giọng tổng hợp local đang đọc lời thoại') });
+    const voiceOptions = { signal, timeout: 6 * 3600000, progress: p => progress(Math.min(70, 5 + Math.round(p * 0.65)), clone ? 'VoxCPM2 đang tạo lời thoại' : 'Giọng tổng hợp local đang đọc lời thoại') };
+    if (clone) await runVoice(manifest, voiceTrack, 'voxcpm2-multi', voiceOptions);
+    else await run(dubbingPythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, voiceTrack, 'linh'], voiceOptions);
     const voiceSynthesisElapsedSeconds = Number(((performance.now() - voiceStarted) / 1000).toFixed(2));
     const verificationStarted = performance.now();
     const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
     if (clone && speechCues.length && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
     voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
-    // Run ASR only after the clone process exits (no concurrent MLX model loads).
+    // Free GPU memory before Whisper unless warm reuse is explicitly selected.
+    if (process.env.STUDIO_VOICE_KEEP_DURING_ASR !== '1') stopVoiceWorker();
     const verificationPath = resolve(workDir, 'post-clone-verification.json');
     if (speechCues.length && process.env.STUDIO_POSTCLONE_VERIFY !== '0') {
       try {
@@ -487,7 +491,7 @@ export async function previewAutomaticVoice(profile, text, output, { signal, cac
     cacheDir,
   }));
   try {
-    await run(voicePythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, output, 'voxcpm2-multi'], { signal, timeout: 6 * 3600000 });
+    await runVoice(manifest, output, 'voxcpm2-multi', { signal });
     const metricsPath = `${output}.metrics.json`;
     const verificationPath = `${output}.verification.json`;
     await run(speakerPythonPath(), [resolve(project, 'scripts/speaker_pipeline.py'), 'compare-voices', profile.referenceAudio, output, verificationPath], { signal, timeout: 6 * 3600000 });
@@ -523,7 +527,8 @@ export async function previewAutomaticVoiceCandidates(candidates, text, { signal
 
   try {
     await writeFile(manifest, JSON.stringify({ duration: candidates.length * slotSeconds, cues, profiles, cacheDir, metricsPath }));
-    await run(voicePythonPath(), [resolve(project, 'scripts/create_dub_audio.py'), manifest, batchAudio, 'voxcpm2-multi'], { signal, timeout: 6 * 3600000 });
+    await runVoice(manifest, batchAudio, 'voxcpm2-multi', { signal });
+    stopVoiceWorker();
     for (const [index, candidate] of candidates.entries()) {
       await run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-ss', String(index * slotSeconds), '-i', batchAudio, '-t', String(slotSeconds), '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', candidate.output], { signal, timeout: 60000 });
     }

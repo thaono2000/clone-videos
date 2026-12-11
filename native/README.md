@@ -1,0 +1,31 @@
+# Hybrid migration
+
+The existing UI, SQLite data, review/consent gates and Node routes stay authoritative. The Rust core is a loopback streaming reverse proxy and process launcher, not yet a full backend port. The Tauri window is a development shell (no remote IPC capabilities, no installer or model bundling). Run from repository root.
+
+## AI worker and CPU fitting
+
+    npm run web:warm
+
+This retains one model between consecutive approved multi-speaker generation jobs. It is experimental on 18 GB unified memory: the resident VoxCPM model can coexist with the post-clone Whisper model. If memory pressure occurs, use the safe command:
+
+    STUDIO_PERSISTENT_VOICE=1 npm run web
+
+This releases the worker before Whisper and other AI jobs. Default npm run web uses the existing one-shot worker. STUDIO_VOICE_IDLE_MS defaults to 60000, bounded to 1-600 seconds. STUDIO_FIT_WORKERS defaults to 2, bounded to 1-4. Only CPU fitting is parallel; GPU inference remains serialized. Keep consent and output checks enabled. Cache deduplication remains active. No undocumented prompt-feature API is assumed.
+
+## Native VoxCPM2 benchmark
+
+Build upstream https://github.com/mii-nipah/voxcpm-rs (record the commit used), using cargo build --release --example clone --no-default-features --features wgpu. Download compatible upstream OpenBMB VoxCPM2 weights separately. Use an authorized reference and exact transcript:
+
+    npm run dub:benchmark:native -- --binary /absolute/path/to/clone --model-dir /path/to/VoxCPM2 --reference /path/to/ref.wav --transcript-file ref.txt --target-file target.txt --out native-result --authorized
+
+The example is run in combined conditioning mode with seven steps. Compare cold wall-time and output quality separately from warm inference; native is not enabled for production. On M3/18 GB, WGPU F32 may require substantially more memory than MLX 4-bit. No native speedup has been measured.
+
+## Rust and desktop development
+
+    cargo run --release --manifest-path native/core/Cargo.toml
+
+This starts Node on 4174 and exposes the gateway on 4173. Stop any existing studio before launching it. In another terminal:
+
+    cargo run --manifest-path native/desktop/Cargo.toml
+
+This opens the existing UI in a native Tauri window; start the gateway first. Both prototypes require build/test and API parity verification. The desktop is not a standalone bundled release. Full backend migration needs native job/storage/download implementations, a schema migration plan, API contract tests, cancellation/shutdown parity, and installer testing. Do not run two services on the same SQLite root.

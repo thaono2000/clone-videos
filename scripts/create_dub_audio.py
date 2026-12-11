@@ -2,6 +2,7 @@
 """Create a locally synthesized, subtitle-timed Vietnamese voice track."""
 import array
 import gc
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -193,11 +194,37 @@ def generate_clone(model, text, reference_audio, reference_text, inference_times
     )))
 
 
+class ModelStore:
+    """Single resident model; never hold 4-bit and 8-bit simultaneously."""
+    def __init__(self):
+        self.name = None
+        self.model = None
+
+    def acquire(self, name, loader):
+        reused = self.name == name and self.model is not None
+        if not reused:
+            self.clear()
+            self.model = loader(name)
+            self.name = name
+        return self.model, reused
+
+    def clear(self):
+        self.model = None
+        self.name = None
+        gc.collect()
+        if "mlx.core" in sys.modules:
+            sys.modules["mlx.core"].metal.clear_cache()
+
+
 def main():
     if len(sys.argv) != 4:
         raise RuntimeError("Thiếu đường dẫn dữ liệu lồng tiếng.")
     manifest_path, output_path = map(Path, sys.argv[1:3])
-    engine = sys.argv[3]
+    create_audio(manifest_path, output_path, sys.argv[3])
+
+
+def create_audio(manifest_path, output_path, engine, model_store=None):
+    manifest_path, output_path = Path(manifest_path), Path(output_path)
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     cues, skipped_no_speech = filter_confirmed_non_speech(data.get("cues", []), data.get("skippedNoSpeechCues", 0))
     duration = float(data.get("duration", 0))
@@ -319,7 +346,10 @@ def main():
                     from mlx_audio.tts.utils import load_model
                     mx.reset_peak_memory()
                     load_started = time.perf_counter()
-                    model_instance = load_model(model_name)
+                    if model_store is None:
+                        model_instance, model_reused = load_model(model_name), False
+                    else:
+                        model_instance, model_reused = model_store.acquire(model_name, load_model)
                     load_seconds = time.perf_counter() - load_started
                 except Exception as error:
                     raise RuntimeError(f"Không thể nạp {model_name}; không tự chuyển sang model khác.") from error
@@ -378,11 +408,13 @@ def main():
                 finally:
                     metal_peak = int(mx.get_peak_memory())
                     del model_instance
-                    gc.collect()
-                    mx.metal.clear_cache()
+                    if model_store is None:
+                        gc.collect()
+                        mx.metal.clear_cache()
                 group_config = group[0]['config']
                 model_metrics.append({
                     'model': model_name, 'load_seconds': round(load_seconds, 3),
+                    'model_reused': model_reused,
                     'generation_seconds': round(time.perf_counter() - generation_started, 3),
                     'synthesis_seconds': round(synthesis_seconds, 3),
                     'normalization_seconds': round(normalization_seconds, 3),
@@ -392,7 +424,7 @@ def main():
 
         generation_stage_seconds = time.perf_counter() - generation_stage_started
         fitting_started = time.perf_counter()
-        for task in tasks:
+        def fit_task(task):
             index = task['index']
             cue = task['cue']
             raw_path, wav_path = folder / f"{index:05d}-raw.wav", folder / f"{index:05d}.wav"
@@ -418,7 +450,15 @@ def main():
                 samples = read_clip(fast_path)
                 if len(samples) > RATE * window * 1.04:
                     raise RuntimeError(f"Cue {index} không thể căn vừa thời lượng. Hãy rút gọn câu dịch rồi thử lại.")
-            clips.append((task['start'], crossfade(samples)))
+            return (task['start'], crossfade(samples))
+
+        # CPU/FFmpeg only: bounded concurrency, preserve the original cue order.
+        fit_workers = max(1, min(4, int(os.environ.get('STUDIO_FIT_WORKERS', '2'))))
+        if fit_workers == 1:
+            clips = [fit_task(task) for task in tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=fit_workers) as pool:
+                clips = list(pool.map(fit_task, tasks))
         if len(clips) != len(cues):
             raise RuntimeError(f"Chỉ tạo được {len(clips)}/{len(cues)} câu thoại; không xuất video thiếu câu.")
         fitting_seconds = time.perf_counter() - fitting_started
@@ -442,6 +482,8 @@ def main():
         "cache_hits": cache_hits,
         "deduplicated_segments": deduplicated_segments,
         "mixer_backend": mixer_backend,
+        "fit_workers": fit_workers,
+        "persistent_worker": model_store is not None,
         "stage_seconds": {
             "preparation": round(preparation_seconds, 3),
             "generation_and_cache": round(generation_stage_seconds, 3),

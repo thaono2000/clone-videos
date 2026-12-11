@@ -30,7 +30,9 @@
     "dub:diagnose": "python3 scripts/dubbing_lab.py diagnose",
     "dub:speaker-first": ".venv/bin/python scripts/dubbing_lab.py speaker-first",
     "dub:benchmark": ".voxcpm-venv/bin/python scripts/benchmark_clone.py",
-    "dub:score": "python3 scripts/score_clone_benchmark.py"
+    "dub:score": "python3 scripts/score_clone_benchmark.py",
+    "web:warm": "STUDIO_PERSISTENT_VOICE=1 STUDIO_VOICE_KEEP_DURING_ASR=1 node src/web-server.js",
+    "dub:benchmark:native": "python3 scripts/benchmark_native.py"
   },
   "dependencies": {
     "playwright": "^1.56.1"

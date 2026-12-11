@@ -33,3 +33,6 @@ __pycache__/
 *.vtt
 
 /native/audio-mixer/target/
+
+/native/core/target/
+/native/desktop/target/

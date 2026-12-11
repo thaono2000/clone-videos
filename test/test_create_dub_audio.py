@@ -45,6 +45,17 @@ class CreateDubAudioTest(unittest.TestCase):
         self.assertEqual(skipped, 3)
 
 
+    def test_model_store_reuses_only_one_model(self):
+        store = dub.ModelStore()
+        loader = unittest.mock.Mock(side_effect=lambda name: object())
+        first, reused = store.acquire('4bit', loader)
+        self.assertFalse(reused)
+        self.assertEqual(store.acquire('4bit', loader), (first, True))
+        self.assertFalse(store.acquire('8bit', loader)[1])
+        self.assertEqual(loader.call_count, 2)
+        store.clear()
+        self.assertIsNone(store.model)
+
     def test_mixer_python_default_and_native_failure_preserves_output(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "track.wav"
