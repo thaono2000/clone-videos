@@ -31,3 +31,15 @@ This starts Node on 4174 and exposes the gateway on 4173. Stop any existing stud
 This opens the existing UI in a native Tauri window; start the gateway first. Both prototypes require build/test and API parity verification. The desktop is not a standalone bundled release. Full backend migration needs native job/storage/download implementations, a schema migration plan, API contract tests, cancellation/shutdown parity, and installer testing. Do not run two services on the same SQLite root.
 
 CPU normalization overlaps GPU inference using a bounded two-thread pool (up to four outstanding results); all futures are checked before fitting. Metrics sum CPU normalization task wall times and therefore are not additive to inference wall time.
+
+## Bounded episode rendering and post-clone cache
+
+From the repository root after building the optional Rust mixer:
+
+    STUDIO_RUST_MIXER="$PWD/native/audio-mixer/target/release/studio-audio-mixer" STUDIO_PARALLEL_EPISODES=1 STUDIO_VERIFY_ASR_CACHE=1 STUDIO_PERSISTENT_VOICE=1 npm run web
+
+The opt-in render lane releases the AI job only after TTS and post-clone verification finish, allowing the next queued episode to start while FFmpeg muxes/decodes the prior episode. At most one handed-off renderer is tracked; when that lane is occupied the next job retains its AI slot through rendering. No concurrent GPU inference is introduced. Cancel, close and profile revocation track both lanes. Default execution remains sequential. Test on local hardware before enabling for production.
+
+The optional per-job post-clone ASR cache keys the exact 16 kHz PCM window and a pinned local Whisper snapshot plus MLX runtime versions. Expected text is always rescored; short/overlap checks and strict review are unchanged. Without a resolvable snapshot only in-process deduplication is used. Empty or failed inference is never cached. Cache files in the private job directory are not source artifacts. Disable persistent QA caching by unsetting STUDIO_VERIFY_ASR_CACHE. The cache improves repeated exports, not unique cold inference.
+
+These changes do not implement native VoxCPM inference, batch generation, reference-feature caching, a replacement Rust API/database, or a bundled desktop release. Measure real cold and warm three-episode wall times, quality and peak memory before claiming a speedup. The existing native benchmark remains experimental.

@@ -381,7 +381,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   return result;
 }
 
-export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false } = {}) {
+export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false, onRenderReady = () => {} } = {}) {
   if (!checkpoint || !Array.isArray(checkpoint.cues) || !checkpoint.cues.length) throw Error('Không có timeline lồng tiếng đã phân tích.');
   const unresolvedQuality = pendingQuality(checkpoint.cues);
   if (unresolvedQuality.length) throw Error(`Còn ${unresolvedQuality.length} câu cần duyệt chất lượng ASR/dịch/timing.`);
@@ -429,7 +429,7 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
         progress(71, 'Whisper kiểm tra track giọng Việt trước khi ghép video');
         await run(pythonPath(), [resolve(project, 'scripts/verify_dub_track.py'), manifest, voiceTrack, verificationPath, '--model', opts.whisperModel || 'mlx-community/whisper-small-mlx'], { signal, timeout: 6 * 3600000 });
         const verification = JSON.parse(await readFile(verificationPath, 'utf8'));
-        voiceMetricsData.post_clone_verification = { total: verification.total, pass: verification.pass, review: verification.review, report: 'post-clone-verification.json' };
+        voiceMetricsData.post_clone_verification = { total: verification.total, pass: verification.pass, review: verification.review, report: 'post-clone-verification.json', asrCache: verification.asr_cache || null };
         if (process.env.STUDIO_POSTCLONE_STRICT === '1' && verification.review) throw Error(`Post-clone ASR: ${verification.review} câu cần kiểm tra.`);
       } catch (error) {
         if (signal?.aborted || process.env.STUDIO_POSTCLONE_STRICT === '1') throw error;
@@ -440,6 +440,9 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     await atomicText(voiceMetrics, JSON.stringify(voiceMetricsData, null, 2), { replace: true });
     const renderStarted = performance.now();
     const postCloneVerificationElapsedSeconds = Number(((renderStarted - verificationStarted) / 1000).toFixed(2));
+    signal?.throwIfAborted();
+    // The remaining stages use FFmpeg only. The caller may release the AI lane.
+    onRenderReady();
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
     const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
     await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });

@@ -373,3 +373,48 @@ test('audio preview refuses to label source audio as a missing Demucs vocals ste
     await assert.rejects(() => studio.getCueAudio(id, 0, .3, .7, 'vocals'), /Không có audio Demucs vocals/);
   } finally { await studio.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('opt-in episode rendering releases the AI lane and cancel reaches handed-off job', {timeout:30000}, async()=>{
+  const root=mkdtempSync(join(tmpdir(),'studio-render-lane-'));
+  video(root); video(root,'episode-02.mp4');
+  const old=process.env.STUDIO_PARALLEL_EPISODES;
+  process.env.STUDIO_PARALLEL_EPISODES='1';
+  let releaseFirst, enteredSecond=false;
+  const firstRender=new Promise(resolve=>{releaseFirst=resolve;});
+  const studio=createStudio(root,{
+    speakerReady:()=>true,voiceReady:()=>true,
+    prepareAutomaticDub:async(_file,_original,_translated,_opts,{workDir})=>{
+      mkdirSync(workDir,{recursive:true});
+      return {workDir,duration:2,sourceAudio:'',vocalsAudio:'',backgroundAudio:'',verifiedEngines:[],
+        speakers:[{speaker_id:'SPEAKER_00',turn_count:0,candidates:[],embedding:null}],
+        cues:[{start:0,end:1,speakerId:null,sourceCueId:'source-1',sourceText:'',text:'[Nhạc nền]'}]};
+    },
+    generateAutomaticDub:async(file,output,_cp,_assignments,_opts,{signal,onRenderReady})=>{
+      if(file.endsWith('episode-01.mp4')){
+        onRenderReady(); await firstRender; signal.throwIfAborted();
+      }else{enteredSecond=true;onRenderReady();}
+      writeFileSync(output,'test-render');
+    },
+  });
+  try{
+    const ids=[];
+    for(const media of ['episode-01.mp4','episode-02.mp4']){
+      const {id}=studio.enqueue({authorized:true,media,kind:'dub-auto'});ids.push(id);
+      await waitFor(studio,id,['needs_review']);
+      const review=studio.getSpeakerReview(id);
+      await studio.saveTimeline({authorized:true,jobId:id,cues:review.cues.map(c=>({...c,groundTruthReviewed:true,groundTruthStatus:'no_speech'}))});
+    }
+    studio.continueDub({authorized:true,voiceAuthorized:true,jobId:ids[0]});
+    studio.continueDub({authorized:true,voiceAuthorized:true,jobId:ids[1]});
+    await waitFor(studio,ids[1],['done']);
+    assert.equal(enteredSecond,true);
+    assert.ok(studio.snapshot().rendering.includes(ids[0]));
+    studio.cancel(ids[0]);releaseFirst();
+    await waitFor(studio,ids[0],['canceled']);
+    assert.equal(existsSync(join(root,'episode-01.mp4.studio-dub.mp4')),false);
+  }finally{
+    releaseFirst();await studio.close();
+    if(old===undefined)delete process.env.STUDIO_PARALLEL_EPISODES;else process.env.STUDIO_PARALLEL_EPISODES=old;
+    rmSync(root,{recursive:true,force:true});
+  }
+});

@@ -1,0 +1,20 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EpisodeRenderLane } from '../src/episode-render-lane.js';
+const job = id => ({ id, controller: new AbortController() });
+test('render handoff is bounded, tracks cancellation and releases by identity', () => {
+  const lane = new EpisodeRenderLane(), a = job('a'), b = job('b');
+  assert.equal(lane.tryHandoff(a), true);
+  assert.equal(lane.tryHandoff(b), false);
+  assert.equal(lane.get('a'), a);
+  lane.finish(job('a'));
+  assert.equal(lane.size, 1);
+  lane.get('a').controller.abort();
+  assert.equal(a.controller.signal.aborted, true);
+  lane.finish(a);
+  assert.equal(lane.tryHandoff(a), false);
+  assert.equal(lane.tryHandoff(b), true);
+  assert.deepEqual([...lane.values()], [b]);
+  lane.finish(b);
+  assert.equal(lane.size, 0);
+});
