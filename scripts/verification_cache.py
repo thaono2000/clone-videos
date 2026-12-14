@@ -46,19 +46,36 @@ class TranscriptCache:
                 pass
 
     def transcribe(self, pcm, infer):
-        if not pcm:
-            return ''
-        key = hashlib.sha256(pcm).hexdigest()
-        if key in self.entries:
-            self.hits += 1
-            return self.entries[key]
-        self.misses += 1
-        text = str(infer(pcm)).strip()
-        if text and len(text) <= 4000:
-            self.entries[key] = text
-            if len(self.entries) > MAX_ENTRIES:
-                self.entries.pop(next(iter(self.entries)))
-        return text
+        return self.transcribe_many([pcm], lambda batch: [infer(batch[0])])[0]
+
+    def transcribe_many(self, windows, infer):
+        """Resolve exact hits before batching. Keep the original row order, including blanks."""
+        results = [''] * len(windows)
+        missing = {}
+        for index, pcm in enumerate(windows):
+            if not pcm:
+                continue
+            key = hashlib.sha256(pcm).hexdigest()
+            if key in self.entries:
+                self.hits += 1
+                results[index] = self.entries[key]
+            else:
+                missing.setdefault(key, []).append(index)
+        if missing:
+            self.misses += len(missing)
+            transcripts = infer([windows[indices[0]] for indices in missing.values()])
+            if len(transcripts) != len(missing):
+                raise ValueError('Missing or extra ASR transcripts')
+            for (key, indices), value in zip(missing.items(), transcripts):
+                text = str(value or '').strip()
+                for index in indices:
+                    results[index] = text
+                if text and len(text) <= 4000:
+                    self.hits += len(indices) - 1
+                    self.entries[key] = text
+                    if len(self.entries) > MAX_ENTRIES:
+                        self.entries.pop(next(iter(self.entries)))
+        return results
 
     def save(self):
         if not self.path:

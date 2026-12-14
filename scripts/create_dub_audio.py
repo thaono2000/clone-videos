@@ -2,7 +2,7 @@
 """Create a locally synthesized, subtitle-timed Vietnamese voice track."""
 import array
 import gc
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import math
 import os
@@ -37,12 +37,14 @@ def read_clip(path):
             raise RuntimeError("Định dạng âm thanh giọng đọc không hợp lệ.")
         samples = array.array("h")
         samples.frombytes(audio.readframes(audio.getnframes()))
+        if len(samples) != audio.getnframes():
+            raise RuntimeError("WAV bị thiếu dữ liệu âm thanh.")
         if sys.byteorder != "little":
             samples.byteswap()
         return samples
 
 
-def write_track(path, clips, duration):
+def write_track(path, clips, duration, *, numpy=None):
     frames = max(1, math.ceil(duration * RATE))
     by_chunk = {}
     for start, samples in clips:
@@ -63,6 +65,18 @@ def write_track(path, clips, duration):
             if not entries:
                 output.writeframesraw(b"\0" * count * 4)
                 continue
+            gain = 0.82 / len(entries)
+            if numpy is not None:
+                # Match Python's wide accumulator, double precision and ties-to-even.
+                mixed = numpy.zeros(count, dtype=numpy.int64)
+                for first, last, samples in entries:
+                    left = max(first, offset)
+                    right = min(last, offset + count)
+                    mixed[left-offset:right-offset] += numpy.frombuffer(
+                        samples, dtype=numpy.int16, count=right-left, offset=2*(left-first))
+                mono = numpy.rint(mixed * gain).clip(-32768, 32767).astype("<i2")
+                output.writeframesraw(mono.repeat(2).tobytes())
+                continue
             mixed = [0] * count
             for first, last, samples in entries:
                 left = max(offset, first)
@@ -72,7 +86,6 @@ def write_track(path, clips, duration):
                 for i in range(right - left):
                     mixed[target_start + i] += samples[source_start + i]
             stereo = array.array("h")
-            gain = min(1.0, 0.82 / max(1, len(entries)))
             for sample in mixed:
                 value = max(-32768, min(32767, round(sample * gain)))
                 stereo.extend((value, value))
@@ -82,11 +95,17 @@ def write_track(path, clips, duration):
 
 
 def write_track_selected(path, clips, duration):
-    """Use the opt-in Rust mixer; never silently fall back after a native error."""
+    """Explicit Rust, otherwise NumPy when installed, then the scalar reference."""
     binary = os.environ.get("STUDIO_RUST_MIXER")
     if not binary:
-        write_track(path, clips, duration)
-        return "python"
+        numpy = None
+        if clips and os.environ.get("STUDIO_NUMPY_MIXER", "1") != "0":
+            try:
+                import numpy
+            except ImportError:
+                pass
+        write_track(path, clips, duration, numpy=numpy)
+        return "numpy" if numpy is not None else "python"
     frames = max(1, math.ceil(duration * RATE))
     # Wire format: magic, frame count, clip count, then start/count/PCM16LE.
     # Keep the output temporary on the same filesystem for an atomic publish.
@@ -213,20 +232,188 @@ class ModelStore:
         self.name = None
         gc.collect()
         if "mlx.core" in sys.modules:
-            sys.modules["mlx.core"].metal.clear_cache()
+            sys.modules["mlx.core"].clear_cache()
 
 
-def normalize_cache(ffmpeg, raw_path, cache_path):
-    started = time.perf_counter()
-    cache_tmp = cache_path.with_name(cache_path.stem + f'.{os.getpid()}.part.wav')
+def checked_samples(path):
+    samples = read_clip(path)
+    # Short circuit as soon as any sample meets the existing audibility threshold.
+    if not any(abs(value) >= 100 for value in samples):
+        raise RuntimeError("Không có âm thanh đọc được.")
+    return samples
+
+
+def normalize_clip(ffmpeg, raw, normalized, cache):
+    """Only resample if the actual WAV format requires it. Publish validated PCM atomically."""
     try:
-        run([ffmpeg, '-nostdin', '-y', '-v', 'error', '-i', str(raw_path), '-ac', '1', '-ar', str(RATE), '-c:a', 'pcm_s16le', str(cache_tmp)])
-        if not read_clip(cache_tmp):
-            raise RuntimeError('VoxCPM2 returned an empty segment.')
-        os.replace(cache_tmp, cache_path)
+        with wave.open(str(raw), 'rb') as audio:
+            direct = (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(),
+                      audio.getcomptype()) == (1, 2, RATE, "NONE")
+    except (wave.Error, EOFError):
+        direct = False  # AIFF from say, float WAV, etc.
+    source = raw
+    if not direct:
+        run([ffmpeg, '-nostdin', '-y', '-v', 'error', '-i', str(raw), '-ac', '1',
+             '-ar', str(RATE), '-c:a', 'pcm_s16le', str(normalized)])
+        source = normalized
+    samples = checked_samples(source)
+    if cache:
+        with tempfile.NamedTemporaryFile(dir=cache.parent, prefix=cache.stem + '-',
+                                         suffix='.part.wav', delete=False) as f:
+            temp = Path(f.name)
+        try:
+            shutil.copyfile(source, temp)
+            os.replace(temp, cache)
+        finally:
+            temp.unlink(missing_ok=True)
+    return samples, source, direct
+
+
+def fit_clips(batch, folder, ffmpeg, engine, say, voice, cached):
+    """CPU only. One clip may serve multiple cues with different target windows."""
+    task = batch[0]
+    index = task['index']
+    prefix = folder / f"{index:05d}"
+    raw = prefix.with_suffix('.aiff' if engine == 'linh' else '.raw.wav')
+    normalized = prefix.with_suffix('.wav')
+    norm_time = 0.0
+    direct = False
+    if cached is None:
+        started = time.perf_counter()
+        if engine == 'linh':
+            run([say, "-v", voice, "-r", "190", "-o", str(raw), task['text']])
+        try:
+            samples, source, direct = normalize_clip(ffmpeg, raw, normalized, task.get('cache'))
+        except (RuntimeError, EOFError, wave.Error) as error:
+            raise RuntimeError(f"Câu {index} không có âm thanh đọc được.") from error
+        norm_time = time.perf_counter() - started
+    else:
+        samples, source = cached, task['cache']
+
+    fitting = time.perf_counter()
+    fitted = {}
+    clips = []
+    fast = prefix.with_suffix('.fast.wav')
+    for cue in batch:
+        index = cue['index']
+        window = max(0.15, cue['end'] - cue['start'])
+        speed = len(samples) / (RATE * window)
+        if speed > (1.5 if engine == "voxcpm2-multi" else 2.0):
+            raise RuntimeError(f"Cue {index} dài hơn thời lượng phụ đề. Hãy rút gọn hoặc dịch lại câu thoại trước khi tăng tốc giọng.")
+        tempo = f"{speed:.5f}" if speed > 1.04 else None
+        if tempo not in fitted:
+            audio = samples
+            if tempo:
+                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source),
+                     "-af", f"atempo={tempo}", "-ac", "1", "-ar", str(RATE),
+                     "-c:a", "pcm_s16le", str(fast)])
+                audio = checked_samples(fast)
+            fitted[tempo] = crossfade(audio)
+        if tempo and len(fitted[tempo]) > RATE * window * 1.04:
+            raise RuntimeError(f"Cue {index} không thể căn vừa thời lượng. Hãy rút gọn câu dịch rồi thử lại.")
+        clips.append((index, cue['start'], fitted[tempo]))
+    for path in (raw, normalized, fast):
+        path.unlink(missing_ok=True)
+    return clips, norm_time, time.perf_counter() - fitting, direct
+
+
+class ClipPipeline:
+    """Bound raw WAVs and pending work, and restore cue order across model groups."""
+
+    def __init__(self, pool, workers, count, *settings):
+        self.pool = pool
+        self.limit = workers * 2
+        self.settings = settings
+        self.pending = set()
+        self.clips = [None] * count
+        self.completed = self.direct = 0
+        self.normalization = self.fitting = 0.0
+
+    def collect(self, future):
+        self.pending.remove(future)
+        clips, norm, fit, direct = future.result()
+        self.direct += int(direct)
+        self.normalization += norm
+        self.fitting += fit
+        for index, start, audio in clips:
+            self.clips[index - 1] = (start, audio)
+        self.completed += len(clips)
+        print(f"STUDIO_PROGRESS={round(self.completed / len(self.clips) * 100)}", flush=True)
+
+    def make_room(self):
+        # Do not stall a free worker behind an earlier slow atempo process.
+        done = {job for job in self.pending if job.done()}
+        if not done and len(self.pending) >= self.limit:
+            done, _ = wait(self.pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            self.collect(future)
+
+    def submit(self, batch, cached=None):
+        self.make_room()
+        self.pending.add(self.pool.submit(fit_clips, batch, *self.settings, cached))
+
+    def finish(self):
+        started = time.perf_counter()
+        for future in tuple(self.pending):
+            self.collect(future)
         return time.perf_counter() - started
-    finally:
-        cache_tmp.unlink(missing_ok=True)
+
+
+def generate_group(name, batches, pipeline, store, audits, folder):
+    """Serialize MLX on the calling thread and overlap CPU work with the next cue."""
+    from voxcpm_runtime import reference_encoder
+    import mlx.core as mx
+    from mlx_audio.audio_io import write as audio_write
+    from mlx_audio.tts.utils import load_model
+
+    started = time.perf_counter()
+    mx.reset_peak_memory()
+    try:
+        model, reused = store.acquire(name, load_model)
+        if not reused and os.environ.get("STUDIO_VOXCPM_COMPILE") == "1":
+            model.compile_model()
+    except Exception as error:
+        store.clear()
+        raise RuntimeError(f"Không thể nạp {name}; không tự chuyển sang model khác.") from error
+    load_seconds = time.perf_counter() - started
+    encoder = None
+    if os.environ.get("STUDIO_REFERENCE_CACHE") == "1":
+        encoder = reference_encoder(model, mx.eval)
+    generated_seconds = synthesis = 0.0
+    generation_started = time.perf_counter()
+    for batch in batches:
+        task = batch[0]
+        index = task['index']
+        pipeline.make_room()
+        raw = folder / f"{index:05d}.raw.wav"
+        try:
+            started = time.perf_counter()
+            result = generate_clone(
+                encoder.for_task(task) if encoder else model,
+                task['text'], task['profile']['referenceAudio'], task['reference_text'],
+                task['config']['inference_timesteps'], task['config']['cfg_value'])
+            audio_write(str(raw), result.audio, result.sample_rate)
+            synthesis += time.perf_counter() - started
+            generated_seconds += len(result.audio) / result.sample_rate
+            del result
+        except Exception as error:
+            raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index} bằng {name}.") from error
+        pipeline.submit(batch)
+        audits[task['profile']['id']]['generation_calls'] += 1
+    info = encoder.encode.cache_info() if encoder else None
+    return {
+        'model': name, 'load_seconds': round(load_seconds, 3), 'model_reused': reused,
+        'generation_seconds': round(time.perf_counter() - generation_started, 3),
+        'synthesis_seconds': round(synthesis, 3), 'generated_audio_seconds': round(generated_seconds, 3),
+        'synthesis_rtf': round(synthesis / generated_seconds, 5) if generated_seconds else None,
+        'reference_cache_enabled': bool(encoder), 'reference_cache_hits': info.hits if info else 0,
+        'reference_cache_misses': info.misses if info else 0,
+        'compile_requested': os.environ.get("STUDIO_VOXCPM_COMPILE") == "1",
+        'generation_calls': len(batches),
+        'inference_timesteps': sorted({b[0]['config']['inference_timesteps'] for b in batches}),
+        'cfg_values': sorted({b[0]['config']['cfg_value'] for b in batches}),
+        'metal_peak_bytes': int(mx.get_peak_memory()),
+    }
 
 
 def main():
@@ -241,7 +428,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     cues, skipped_no_speech = filter_confirmed_non_speech(data.get("cues", []), data.get("skippedNoSpeechCues", 0))
     duration = float(data.get("duration", 0))
-    if (not cues and skipped_no_speech == 0) or duration <= 0:
+    if (not cues and skipped_no_speech == 0) or not math.isfinite(duration) or duration <= 0:
         raise RuntimeError("Không có câu thoại được duyệt hoặc video không hợp lệ.")
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -262,7 +449,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
             raise RuntimeError("Không tìm thấy giọng đọc macOS (say).")
         voice = os.environ.get("STUDIO_TTS_VOICE", "Linh")
     else:
-        say = None
+        say = voice = None
 
     audits = {}
     reference_hashes = {}
@@ -297,8 +484,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                 "reference_audio_sha256": reference_hash,
                 "reference_text_sha256": hashlib.sha256(reference_text.encode("utf-8")).hexdigest(),
                 "reference_text_characters": len(reference_text),
-                "reference_audio_passed_to_model": True, "reference_text_passed_to_model": True,
-                "conditioning": "VoxCPM2 reference audio + exact transcript",
+                "conditioning": "VoxCPM2 reference audio (ref_text supplied for compatibility)",
                 "models": [], "generation_calls": 0, "cache_hits": 0,
             }
         audit = audits[profile["id"]]
@@ -307,179 +493,86 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
         parameters = {'inference_timesteps': config['inference_timesteps'], 'cfg_value': config['cfg_value']}
         cached = None
         if multi:
-            cached = cache_dir / f"{profile['id']}-{cache_key(profile['id'], text, reference_hash, reference_text, config['model'], **parameters)}.wav"
+            # Experimental compiled kernels may differ numerically from eager MLX.
+            model_key = config['model'] + ('/compiled-v1' if os.environ.get('STUDIO_VOXCPM_COMPILE') == '1' else '')
+            digest = cache_key(profile['id'], text, reference_hash, reference_text, model_key, **parameters)
+            cached = cache_dir / f"{profile['id']}-{digest}.wav"
         tasks.append({
             'index': index, 'cue': cue, 'text': text, 'start': start, 'end': end,
             'profile': profile, 'reference_text': reference_text, 'config': config,
-            'cache': cached, 'parameters': parameters,
+            'cache': cached, 'reference_hash': reference_hash,
         })
     if multi:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
     preparation_seconds = time.perf_counter() - started
     generation_stage_started = time.perf_counter()
-    clips = []
-    cache_hits = 0
-    deduplicated_segments = 0
-    generated_segments = 0
+    cache_hits = deduplicated_segments = generated_segments = 0
     model_metrics = []
     models_used = []
-    mx = None
+    store = model_store if model_store is not None else ModelStore()
+    fit_workers = max(1, min(4, int(os.environ.get('STUDIO_FIT_WORKERS', '2'))))
     with tempfile.TemporaryDirectory(prefix="studio-tts-") as temp:
         folder = Path(temp)
-        if engine != "linh":
+        with ThreadPoolExecutor(max_workers=fit_workers) as pool:
+            pipeline = ClipPipeline(pool, fit_workers, len(tasks), folder, ffmpeg, engine, say, voice)
             groups = {}
             for task in tasks:
-                groups.setdefault(task['config']['model'], []).append(task)
-            completed = 0
-            for model_name, group in groups.items():
-                if model_name not in models_used:
-                    models_used.append(model_name)
-                pending = []
-                for task in group:
-                    cache_path = task['cache']
-                    if cache_path and cache_path.is_file():
-                        try:
-                            if not read_clip(cache_path):
-                                raise RuntimeError("Empty cached audio")
-                            task['audio_path'] = cache_path
-                            cache_hits += 1
-                            audits[task['profile']['id']]['cache_hits'] += 1
-                            completed += 1
-                            print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
-                            continue
-                        except (OSError, RuntimeError, wave.Error):
-                            cache_path.unlink(missing_ok=True)
-                    pending.append(task)
-                if not pending:
+                if engine == 'linh':
+                    pipeline.submit([task])
                     continue
-                try:
-                    import mlx.core as mx
-                    from mlx_audio.audio_io import write as audio_write
-                    from mlx_audio.tts.utils import load_model
-                    mx.reset_peak_memory()
-                    load_started = time.perf_counter()
-                    if model_store is None:
-                        model_instance, model_reused = load_model(model_name), False
-                    else:
-                        model_instance, model_reused = model_store.acquire(model_name, load_model)
-                    load_seconds = time.perf_counter() - load_started
-                except Exception as error:
-                    raise RuntimeError(f"Không thể nạp {model_name}; không tự chuyển sang model khác.") from error
-                generation_started = time.perf_counter()
-                group_calls = 0
-                synthesis_seconds = 0.0
-                normalization_seconds = 0.0
-                generated_paths = set()
-                normalization_pool = ThreadPoolExecutor(max_workers=2)
-                normalization_futures = []
-                try:
-                    for task in pending:
-                        index = task['index']
-                        raw_path = folder / f"{index:05d}-raw.wav"
-                        # A repeated sentence with identical model/reference/parameters
-                        # may have been generated earlier in this same group.
-                        if task['cache'] and task['cache'] in generated_paths:
-                            task['audio_path'] = task['cache']
-                            cache_hits += 1
-                            deduplicated_segments += 1
-                            audits[task['profile']['id']]['cache_hits'] += 1
-                            completed += 1
-                            print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
-                            continue
+                name = task['config']['model']
+                identity = task['cache'] or task['index']
+                groups.setdefault(name, {}).setdefault(identity, []).append(task)
+
+            fitting_seconds = 0.0
+            for name, batches in groups.items():
+                models_used.append(name)
+                pending = []
+                norm_before = pipeline.normalization
+                for batch in batches.values():
+                    task = batch[0]
+                    cached = None
+                    if task['cache'] and task['cache'].is_file():
                         try:
-                            synthesis_started = time.perf_counter()
-                            result = generate_clone(
-                                model_instance, task['text'], task['profile']['referenceAudio'],
-                                task['reference_text'], task['config']['inference_timesteps'],
-                                task['config']['cfg_value'],
-                            )
-                            audio_write(str(raw_path), result.audio, result.sample_rate)
-                            synthesis_seconds += time.perf_counter() - synthesis_started
-                            if not raw_path.is_file() or raw_path.stat().st_size <= 44:
-                                raise RuntimeError("VoxCPM2 returned an empty segment.")
-                            if task['cache']:
-                                # Overlap CPU resampling with the next GPU generation.
-                                # Limit the queue so raw files and memory do not grow unchecked.
-                                if len(normalization_futures) >= 4:
-                                    normalization_seconds += normalization_futures.pop(0).result()
-                                normalization_futures.append(normalization_pool.submit(
-                                    normalize_cache, ffmpeg, raw_path, task['cache']))
-                                task['audio_path'] = task['cache']
-                                generated_paths.add(task['cache'])
-                            else:
-                                task['audio_path'] = raw_path
-                            group_calls += 1
-                            generated_segments += 1
-                            audits[task['profile']['id']]['generation_calls'] += 1
-                        except Exception as error:
-                            raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index} bằng {model_name}.") from error
-                        completed += 1
-                        print(f"STUDIO_PROGRESS={round(completed / len(tasks) * 100)}", flush=True)
-                    for future in normalization_futures:
-                        normalization_seconds += future.result()
-                finally:
-                    normalization_pool.shutdown(wait=True, cancel_futures=True)
-                    metal_peak = int(mx.get_peak_memory())
-                    del model_instance
-                    if model_store is None:
-                        gc.collect()
-                        mx.metal.clear_cache()
-                group_config = group[0]['config']
-                model_metrics.append({
-                    'model': model_name, 'load_seconds': round(load_seconds, 3),
-                    'model_reused': model_reused,
-                    'generation_seconds': round(time.perf_counter() - generation_started, 3),
-                    'synthesis_seconds': round(synthesis_seconds, 3),
-                    'normalization_seconds': round(normalization_seconds, 3),
-                    'normalization_overlaps_inference': True,
-                    'generation_calls': group_calls, 'inference_timesteps': sorted({t['config']['inference_timesteps'] for t in group}),
-                    'cfg_values': sorted({t['config']['cfg_value'] for t in group}), 'metal_peak_bytes': metal_peak,
-                })
-
-        generation_stage_seconds = time.perf_counter() - generation_stage_started
-        fitting_started = time.perf_counter()
-        def fit_task(task):
-            index = task['index']
-            cue = task['cue']
-            raw_path, wav_path = folder / f"{index:05d}-raw.wav", folder / f"{index:05d}.wav"
+                            cached = checked_samples(task['cache'])
+                        except (OSError, RuntimeError, EOFError, wave.Error, ValueError):
+                            # Replace only after a fresh, readable WAV is ready.
+                            pass
+                    hits = len(batch)
+                    if cached is None:
+                        pending.append(batch)
+                        hits -= 1
+                        deduplicated_segments += hits
+                    else:
+                        pipeline.submit(batch, cached)
+                    audits[task['profile']['id']]['cache_hits'] += hits
+                    cache_hits += hits
+                if pending:
+                    try:
+                        metrics = generate_group(name, pending, pipeline, store, audits, folder)
+                    finally:
+                        if model_store is None:
+                            store.clear()
+                    generated_segments += len(pending)
+                    model_metrics.append(metrics)
+                fitting_seconds += pipeline.finish()
+                if pending:
+                    metrics['normalization_overlaps_inference'] = True
+                    metrics['normalization_seconds'] = round(pipeline.normalization - norm_before, 3)
             if engine == "linh":
-                aiff = folder / f"{index:05d}.aiff"
-                run([say, "-v", voice, "-r", "190", "-o", str(aiff), task['text']])
-                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(aiff), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
-            elif task.get('cache'):
-                wav_path = task['audio_path']  # Cached PCM is already mono/48 kHz/16-bit.
-            else:
-                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(task['audio_path']), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(wav_path)])
-            samples = read_clip(wav_path)
-            if not samples or max(abs(sample) for sample in samples) < 100:
-                raise RuntimeError(f"Câu {index} không có âm thanh đọc được.")
-            window = max(0.15, task['end'] - task['start'])
-            speed = len(samples) / (RATE * window)
-            if speed > 1.04:
-                limit = 1.5 if engine == "voxcpm2-multi" else 2.0
-                if speed > limit:
-                    raise RuntimeError(f"Cue {index} dài hơn thời lượng phụ đề. Hãy rút gọn hoặc dịch lại câu thoại trước khi tăng tốc giọng.")
-                fast_path = folder / f"{index:05d}-fast.wav"
-                run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(wav_path), "-af", f"atempo={speed:.5f}", "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(fast_path)])
-                samples = read_clip(fast_path)
-                if len(samples) > RATE * window * 1.04:
-                    raise RuntimeError(f"Cue {index} không thể căn vừa thời lượng. Hãy rút gọn câu dịch rồi thử lại.")
-            return (task['start'], crossfade(samples))
-
-        # CPU/FFmpeg only: bounded concurrency, preserve the original cue order.
-        fit_workers = max(1, min(4, int(os.environ.get('STUDIO_FIT_WORKERS', '2'))))
-        if fit_workers == 1:
-            clips = [fit_task(task) for task in tasks]
-        else:
-            with ThreadPoolExecutor(max_workers=fit_workers) as pool:
-                clips = list(pool.map(fit_task, tasks))
-        if len(clips) != len(cues):
-            raise RuntimeError(f"Chỉ tạo được {len(clips)}/{len(cues)} câu thoại; không xuất video thiếu câu.")
-        fitting_seconds = time.perf_counter() - fitting_started
+                fitting_seconds += pipeline.finish()
+        generation_stage_seconds = time.perf_counter() - generation_stage_started - fitting_seconds
+        clips = pipeline.clips
+        if pipeline.completed != len(cues) or any(clip is None for clip in clips):
+            raise RuntimeError(f"Chỉ tạo được {pipeline.completed}/{len(cues)} câu thoại; không xuất video thiếu câu.")
         mixing_started = time.perf_counter()
         mixer_backend = write_track_selected(output_path, clips, duration)
         mixing_seconds = time.perf_counter() - mixing_started
+    mx = sys.modules.get("mlx.core") if model_metrics else None
+    for audit in audits.values():
+        audit["reference_audio_passed_to_model"] = audit["generation_calls"] > 0
+        audit["reference_text_passed_to_model"] = audit["generation_calls"] > 0
     cpu_finished = resource.getrusage(resource.RUSAGE_SELF)
     peak_rss = cpu_finished.ru_maxrss
     metrics = {
@@ -492,12 +585,16 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
         "cpu_seconds": round((cpu_finished.ru_utime + cpu_finished.ru_stime) - (cpu_started.ru_utime + cpu_started.ru_stime), 3),
         "peak_rss_bytes": int(peak_rss if sys.platform == "darwin" else peak_rss * 1024),
         "metal_peak_bytes": max((row['metal_peak_bytes'] for row in model_metrics), default=0),
-        "metal_active_bytes": int(mx.metal.get_active_memory()) if mx is not None else 0,
+        "metal_active_bytes": int(mx.get_active_memory()) if mx is not None else 0,
         "generation_calls": generated_segments,
         "cache_hits": cache_hits,
         "deduplicated_segments": deduplicated_segments,
         "mixer_backend": mixer_backend,
         "fit_workers": fit_workers,
+        "direct_pcm_clips": pipeline.direct,
+        "cpu_task_seconds": {"normalization": round(pipeline.normalization, 3),
+                             "fit_and_fade": round(pipeline.fitting, 3)},
+        "fit_overlaps_generation": True,
         "persistent_worker": model_store is not None,
         "stage_seconds": {
             "preparation": round(preparation_seconds, 3),

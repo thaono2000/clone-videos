@@ -8,6 +8,19 @@
 - Python 3.12 để chạy MLX Whisper; Ollama chạy tại `127.0.0.1:11434` với model đã cài local. Không bắt buộc nếu chỉ download.
 - RAM 18 GB: mặc định Whisper small + Qwen3 8B; một tác vụ AI tại một thời điểm. Model lớn sẽ dùng nhiều RAM hơn. Cần dung lượng cho model, video, file xuất và audio tạm.
 
+## Tăng tốc xuất MP4 trên Mac
+
+Sau khi cài môi trường AI, dừng server cũ rồi chạy một trong hai lệnh tại thư mục repo.
+
+- `npm run web` tự dùng NumPy khi có, kiểm tra định dạng WAV trước khi gọi FFmpeg và căn thời lượng trong lúc tạo câu tiếp theo.
+- `npm run web:fast` bật thêm ba tối ưu cho lồng tiếng nhiều nhân vật. Tập sau có thể bắt đầu tạo giọng khi tập trước đã kiểm tra xong và đang ghép MP4. VoxCPM2 có thể dùng lại đặc trưng của cùng một mẫu giọng trong một lượt chạy. Whisper lưu kết quả theo đúng đoạn PCM và phiên bản model để hỗ trợ xuất lại.
+
+Cả hai lệnh giữ nguyên model, số bước tạo giọng, ngưỡng kiểm tra và bước giải mã đầu ra. Mặc định hệ thống ghi các câu cần nghe lại vào báo cáo. Để ngăn xuất khi kiểm tra giọng lỗi hoặc còn câu cần duyệt, chạy `STUDIO_POSTCLONE_STRICT=1 npm run web:fast`. Không chạy hai server trên cùng dữ liệu SQLite.
+
+Sau khi hoàn tất ba tập, chạy `npm run dub:timings` để đọc kết quả ba lần xuất gần nhất từ cơ sở dữ liệu mặc định. Dùng `npm run dub:timings -- --batch <ID> --count 3` để giới hạn trong một lô. Trường `elapsedSeconds` tính từ lúc bắt đầu xuất đến khi tạo xong MP4 cuối, bao gồm khoảng chờ. `activeSeconds` loại các khoảng không có tập nào đang xuất và chỉ tính một lần phần chạy song song. Báo cáo không tính thời gian tạo phụ đề, phân tích và duyệt trước khi xuất. Với dữ liệu cũ thiếu mốc thời gian hoặc lô chưa đủ số tập, trường `totals` sẽ là `null`.
+
+Có thể chạy `npm run dub:benchmark:audio` để đo riêng bước căn thời lượng và trộn WAV bằng âm thử trong thư mục tạm. Xem [cách đo và các tùy chọn thử nghiệm](native/README.md#measuring-exports) trước khi bật thêm tính năng.
+
 ## 1. Cài đặt lần đầu
 
 Tắt bản cũ bằng Ctrl+C. Giải nén ZIP vào thư mục mới; không xóa thư mục `~/Downloads/video-downloader` chứa dữ liệu thật.

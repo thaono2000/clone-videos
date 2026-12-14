@@ -60,7 +60,7 @@ class CreateDubAudioTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "track.wav"
             clips = [(0, array.array("h", [1000, -1000]))]
-            with patch.dict(os.environ, {"STUDIO_RUST_MIXER": ""}):
+            with patch.dict(os.environ, {"STUDIO_RUST_MIXER": "", "STUDIO_NUMPY_MIXER": "0"}):
                 self.assertEqual(dub.write_track_selected(output, clips, 0.01), "python")
             original = output.read_bytes()
             with patch.dict(os.environ, {"STUDIO_RUST_MIXER": str(Path(folder) / "missing")}):

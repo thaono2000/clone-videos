@@ -237,6 +237,11 @@ async function checkAI() {
   } catch (error) { studioNotice(error.message, true); }
 }
 
+function voiceReferenceSummary(audit) {
+  if (audit?.generation_calls === 0 && audit.cache_hits > 0) return 'Dùng lại âm thanh đã lưu cho mẫu giọng này';
+  return audit?.reference_audio_passed_to_model && audit?.reference_text_passed_to_model
+    ? 'Đã gửi mẫu giọng và transcript cho VoxCPM2' : 'Chưa xác minh được mẫu giọng và transcript';
+}
 function renderProfiles(review) {
   const box = $('speakerProfiles'); box.replaceChildren();
   if (!review.profiles?.length) { box.append(elem('p', 'Series này chưa có voice profile đã duyệt.', 'muted')); return; }
@@ -254,7 +259,7 @@ function renderProfiles(review) {
         preview.src = result.url; preview.hidden = false;
         const similarity = result.verification?.cosine_similarity;
         const passed = result.metrics?.speaker_references?.[0];
-        verification.textContent = `ECAPA cosine ${Number.isFinite(similarity) ? similarity.toFixed(3) : 'không có'} · ref audio ${passed?.reference_audio_passed_to_model ? 'đã truyền' : 'không xác nhận'} · ref transcript ${passed?.reference_text_passed_to_model ? 'đã truyền' : 'không xác nhận'}. Điểm này chỉ để tham khảo; hãy nghe preview để xác nhận.`;
+        verification.textContent = `ECAPA cosine ${Number.isFinite(similarity) ? similarity.toFixed(3) : 'không có'} · ${voiceReferenceSummary(passed)}. Điểm này chỉ để tham khảo; hãy nghe preview để xác nhận.`;
         await preview.play().catch(() => {});
       }
       button.disabled = false; button.textContent = 'Tạo và nghe thử giọng đã clone';
@@ -296,7 +301,7 @@ function renderSpeakerCards(review) {
               clonePreview.src = result.url; clonePreview.hidden = false;
               const similarity = result.verification?.cosine_similarity;
               const ref = result.metrics?.speaker_references?.[0];
-              cloneResult.textContent = `ECAPA ${Number.isFinite(similarity) ? similarity.toFixed(3) : '—'} · ${result.metrics?.elapsed_seconds ?? '—'}s · ref audio ${ref?.reference_audio_passed_to_model ? 'đã truyền' : 'không xác nhận'} · transcript ${ref?.reference_text_passed_to_model ? 'đã truyền' : 'không xác nhận'}. Hãy nghe cả mẫu gốc và clone; ECAPA không tự quyết định chất lượng.`;
+              cloneResult.textContent = `ECAPA ${Number.isFinite(similarity) ? similarity.toFixed(3) : '—'} · ${result.metrics?.elapsed_seconds ?? '—'}s · ${voiceReferenceSummary(ref)}. Hãy nghe cả mẫu gốc và clone; ECAPA không tự quyết định chất lượng.`;
               await clonePreview.play().catch(() => {});
             }
           } finally { button.disabled = false; button.textContent = 'Clone thử và so sánh mẫu này'; }
@@ -323,7 +328,7 @@ function renderSpeakerCards(review) {
             row.append(elem('strong', `${index === 0 ? 'Khuyến nghị nghe trước · ' : ''}Mẫu ${candidates.findIndex(candidate => candidate.candidateId === item.candidateId) + 1} · điểm chẩn đoán ${item.diagnosticScore}/100`));
             const clone = elem('audio'); clone.controls = true; clone.preload = 'none'; clone.src = item.url; row.append(clone);
             row.append(elem('p', `Whisper tiếng Việt: ${item.recognizedText || 'không nhận ra lời thoại'} · khớp câu thử ${item.intelligibilityPercent}% · ECAPA ${Number.isFinite(item.verification?.cosine_similarity) ? item.verification.cosine_similarity.toFixed(3) : '—'}.`, 'muted'));
-            row.append(elem('p', `Reference audio ${audit?.reference_audio_passed_to_model ? 'đã truyền' : 'không xác nhận'} · transcript ${audit?.reference_text_passed_to_model ? 'đã truyền' : 'không xác nhận'}. Điểm chỉ hỗ trợ chọn mẫu; hãy nghe cả audio gốc và clone.`, 'muted'));
+            row.append(elem('p', `${voiceReferenceSummary(audit)}. Điểm chỉ hỗ trợ chọn mẫu; hãy nghe cả audio gốc và clone.`, 'muted'));
             batchResults.append(row);
           }
         } finally { button.disabled = false; button.textContent = 'So sánh tối đa 3 mẫu tốt nhất'; }
@@ -810,7 +815,25 @@ async function openSpeakerReview(jobId) {
     if (review.benchmark) {
       const voice = review.benchmark.voice || {};
       benchmark.hidden = false;
-      benchmark.textContent = `Benchmark ${review.benchmark.engine}: voice ${review.benchmark.voiceStageElapsedSeconds}s · ghép video ${review.benchmark.renderElapsedSeconds}s · RAM đỉnh Python ${((voice.peak_rss_bytes || 0) / 1073741824).toFixed(2)} GB · MLX Metal đỉnh ${((voice.metal_peak_bytes || 0) / 1073741824).toFixed(2)} GB · ${review.benchmark.outputDurationSeconds}s. Đây là đo trong tiến trình AI và bước ghép; không phải phép đo công suất GPU.`;
+      const b = review.benchmark, qa = voice.post_clone_verification || {};
+      const cacheHits = (voice.model_metrics || []).reduce((sum, model) => sum + (model.reference_cache_hits || 0), 0);
+      const seconds = value => typeof value === 'number' ? value + 's' : '—';
+      benchmark.textContent = [
+        b.engine,
+        'Video ' + seconds(b.outputDurationSeconds),
+        'Xuất MP4 ' + seconds(b.exportElapsedSeconds),
+        'Tạo giọng ' + seconds(b.voiceSynthesisElapsedSeconds),
+        'Tạo mới ' + (voice.generation_calls ?? '—') + ' câu',
+        'Dùng lại ' + (voice.cache_hits ?? '—') + ' câu',
+        'Dùng lại đặc trưng giọng ' + cacheHits + ' lần',
+        'Trộn WAV ' + seconds(voice.stage_seconds?.mix),
+        'Whisper ' + seconds(b.postCloneVerificationElapsedSeconds),
+        qa.review != null ? qa.review + ' câu cần duyệt' : (qa.status || 'Chưa rõ kết quả kiểm tra giọng'),
+        'Ghép video ' + seconds(b.muxElapsedSeconds ?? b.renderElapsedSeconds),
+        b.fullDecodeVerified ? 'Giải mã toàn bộ ' + seconds(b.fullDecodeElapsedSeconds) : 'Chưa xác minh giải mã toàn bộ',
+        'RAM đỉnh Python ' + ((voice.peak_rss_bytes || 0) / 1073741824).toFixed(2) + ' GB',
+        'Bộ nhớ MLX đỉnh ' + ((voice.metal_peak_bytes || 0) / 1073741824).toFixed(2) + ' GB',
+      ].join(' · ');
     } else benchmark.hidden = true;
     const alignment = review.alignmentReport || {};
     const hybrid = alignment.hybrid || {};

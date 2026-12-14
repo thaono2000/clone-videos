@@ -179,3 +179,25 @@ Regression after the v2 patch:
 - `node --test test/episode-quality.test.js test/subtitle-quality.test.js`: 20 passed, 0 failed.
 
 The current job remains `needs_review`. No full dubbed episode, post-clone verification report, or `voice.wav.metrics.json` exists because the independent review and consent-link gates have not been completed. No source/video/SRT/checkpoint file was overwritten.
+
+## Export refactor validation on Linux x86_64, 2026-12-14
+
+This run used Python 3.12, NumPy 2.3.5, FFmpeg 7.1.6 and a CPU-only environment. No production episode, SQLite checkpoint or approved character recording was available. The historical Mac measurements above describe a separate environment.
+
+### Cached WAV benchmark
+
+The same `scripts/benchmark_audio_pipeline.py` ran against the parent revision and the refactor. Each of three repetitions used the same 435.329 s test timeline with 111 cached tone clips and 23 clips requiring FFmpeg tempo fitting. Fixture setup and output hashing were excluded.
+
+| Configuration | Run 1 | Run 2 | Run 3 | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Parent `7e2a0a5`, scalar Python | 11.0914 s | 11.4233 s | 11.0418 s | 33.5565 s |
+| Refactor with NumPy | 1.7543 s | 2.0117 s | 1.8286 s | 5.5946 s |
+| Refactor with release Rust mixer | 1.9117 s | 1.7448 s | 1.6258 s | 5.2823 s |
+
+All nine WAVs had SHA-256 `fa57d23a2c85954c6a80d6c5cab81b9df41b81fac3e86034ac9eaf9c51b0142d`. These times cover cached clip processing and mixing only. A production comparison needs separate cold and warm runs on the same authorized episodes with QA and full decode enabled.
+
+### Model and output checks
+
+- A reduced, randomly initialized VoxCPM2 model from mlx-audio 0.6.8 ran on MLX CPU 0.32.5 with a synthetic reference tone. Fixed-seed samples matched with and without the reference adapter. Three test generations used one reference encode and two hits. This checks the code path only. Production weights, speaker likeness and Metal throughput remain untested.
+- A four-second fixture used two eSpeak Vietnamese lines supplied through the PCM cache, a test video, a background tone and MLX Whisper Tiny 0.4.3. Both outputs passed full decode, had H.264 and AAC streams of 4 s each, and matched byte for byte. Each mode passed the first line and flagged the second for review. The second transcript varied. Batch size two fell back on one window and took 146.92 s in QA versus 119.37 s with batch size one. The runs shared CPU resources with other work. Batching remains optional and is disabled in the fast preset.
+- The original handoff integration test timed out on the parent. After the queue fix, 114 Node tests including 12 Chromium tests, 46 Python tests including Rust parity, and 3 Rust mixer tests passed. Strict QA blocked publication of a separate short-cue fixture as expected.

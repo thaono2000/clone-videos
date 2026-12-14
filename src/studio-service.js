@@ -70,12 +70,16 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
  async function pump(){
   if(active||closing||queuePaused())return;
   if(voicePreviewPending){voicePreviewTail.then(()=>void pump());return;}
-  const j=db.prepare("SELECT * FROM studio_jobs WHERE status='queued' ORDER BY created LIMIT 1").get();
+  const j=db.prepare("SELECT * FROM studio_jobs WHERE status='queued' ORDER BY created, rowid LIMIT 1").get();
   if(!j)return;
+  // Claim before the first await. Engines may hand off without reporting progress.
+  const claim=db.prepare("UPDATE studio_jobs SET status='running',updated=? WHERE id=? AND status='queued'").run(new Date().toISOString(),j.id);
+  if(!claim.changes)return;
   const controller=new AbortController(),task={id:j.id,controller,promise:null};active=task;
   task.promise=Promise.resolve().then(async()=>{
    try{
     const file=mediaPath(j.media),s=subtitles(file),opts=JSON.parse(j.options),signal=controller.signal;
+    signal.throwIfAborted();
     if(j.kind!=='dub-auto'||j.stage!=='generating'||opts.tts==='linh')stopVoiceWorker();
     if(j.kind==='dub-auto'){
      const output=file+'.studio-dub.mp4',series=seriesId(j.media),workDir=resolve(root,'.download-state','dubbing','jobs',j.id);
@@ -90,11 +94,13 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
        if(process.env.STUDIO_PARALLEL_EPISODES==='1'&&active===task&&rendering.tryHandoff(task)){
         active=null;
         if(!closing)void pump();
+        return true;
        }
+       return false;
       }});
       cp.replaceOutput=false;saveCheckpoint(j.id,'done',cp);
       if(opts.tts==='linh')markVerified('macos-say','Explicit local synthetic voice selected; this is not voice cloning.');else{
-       const models=cp.benchmark?.voice?.models_used||[];
+       const models=(cp.benchmark?.voice?.model_metrics||[]).filter(row=>row.generation_calls>0).map(row=>row.model);
        if(models.some(model=>model.endsWith('VoxCPM2-4bit')))markVerified('voxcpm2','VoxCPM2 4-bit generated mapped speaker segments with reference audio and transcript.');
        if(models.some(model=>model.endsWith('VoxCPM2-8bit')))markVerified('voxcpm2-8bit','VoxCPM2 8-bit generated mapped speaker segments with reference audio and transcript.');
       }markVerified('demucs','Demucs separated vocals/background.');markVerified('ffmpeg','FFmpeg mixed and muxed the dubbed video.');
@@ -313,7 +319,8 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
   const text=String(b.text||'Xin chào. Đây là giọng thử tiếng Việt.').trim();if(!text||text.length>200)throw Error('Câu nghe thử phải từ 1 đến 200 ký tự.');
   const folder=resolve(root,'.download-state','voice-library','previews');await mkdir(folder,{recursive:true});const output=resolve(folder,`${id}.wav`);
   const result=await withVoicePreview(()=>engines.previewAutomaticVoice({id:profile.id,referenceAudio:safeProfileAudio(profile.id),referenceText:profile.reference_text},text,output,{cacheDir:resolve(root,'.download-state','dubbing','cache')}));
-  markVerified('voxcpm2','VoxCPM2 generated preview with reference audio and reference transcript; ECAPA diagnostic completed.');return {url:`/api/studio/voice-preview?id=${encodeURIComponent(id)}`,metrics:result?.metrics||null,verification:result?.verification||null};
+  if(result?.metrics?.generation_calls>0)markVerified('voxcpm2','VoxCPM2 generated preview with reference audio and reference transcript; ECAPA diagnostic completed.');
+  return {url:`/api/studio/voice-preview?id=${encodeURIComponent(id)}`,metrics:result?.metrics||null,verification:result?.verification||null};
  }
  async function previewSpeakerCandidate(b){
   if(b.authorized!==true||b.voiceAuthorized!==true)throw Error('Cần xác nhận quyền xử lý và quyền nhân bản mẫu giọng.');if(!voiceReady())throw Error('VoxCPM2 chưa cài. Chạy npm run setup:voxcpm.');

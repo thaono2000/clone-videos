@@ -381,7 +381,41 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   return result;
 }
 
+async function checkVoiceCoverage(metrics, profiles, cues) {
+  const expected = new Map();
+  for (const cue of cues) {
+    const profile = profiles[cue.speakerId];
+    const item = expected.get(profile.id) || { profile, count: 0 };
+    item.count++;
+    expected.set(profile.id, item);
+  }
+  const refs = metrics.speaker_references;
+  if (!metrics.voice_clone || !Array.isArray(refs) || refs.length !== expected.size ||
+      metrics.cues_in_output !== cues.length || metrics.cues_expected !== cues.length) {
+    throw Error('Thiếu câu thoại hoặc mẫu giọng khi tạo track tiếng Việt.');
+  }
+  for (const ref of refs) {
+    const item = expected.get(ref.profile_id);
+    const { generation_calls: calls, cache_hits: hits } = ref;
+    if (!item || !Number.isInteger(calls) || !Number.isInteger(hits) || calls < 0 || hits < 0 ||
+        calls + hits !== item.count ||
+        (calls && (!ref.reference_audio_passed_to_model || !ref.reference_text_passed_to_model))) {
+      throw Error('Không xác minh được số câu tạo mới và số câu dùng lại cho từng giọng.');
+    }
+    // Warm exports may have zero model calls. Recheck the same reference identity
+    // used by the PCM cache before accepting either a fresh or a cached segment.
+    const sha = data => createHash('sha256').update(data).digest('hex');
+    if (ref.reference_text_sha256 !== sha(item.profile.referenceText.trim()) ||
+        ref.reference_audio_sha256 !== sha(await readFile(item.profile.referenceAudio))) {
+      throw Error('Mẫu giọng hoặc transcript đã thay đổi trong lúc tạo âm thanh.');
+    }
+    expected.delete(ref.profile_id);
+  }
+}
+
 export async function generateAutomaticDub(file, output, checkpoint, assignments, opts, { signal, progress = () => {}, cacheDir, replace = false, onRenderReady = () => {} } = {}) {
+  const exportStartedAt = new Date().toISOString();
+  const exportStarted = performance.now();
   if (!checkpoint || !Array.isArray(checkpoint.cues) || !checkpoint.cues.length) throw Error('Không có timeline lồng tiếng đã phân tích.');
   const unresolvedQuality = pendingQuality(checkpoint.cues);
   if (unresolvedQuality.length) throw Error(`Còn ${unresolvedQuality.length} câu cần duyệt chất lượng ASR/dịch/timing.`);
@@ -419,7 +453,7 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     const voiceSynthesisElapsedSeconds = Number(((performance.now() - voiceStarted) / 1000).toFixed(2));
     const verificationStarted = performance.now();
     const voiceMetricsData = JSON.parse(await readFile(voiceMetrics, 'utf8'));
-    if (clone && speechCues.length && (!voiceMetricsData.voice_clone || !voiceMetricsData.speaker_references?.length || voiceMetricsData.speaker_references.some(reference => !reference.reference_audio_passed_to_model || !reference.reference_text_passed_to_model))) throw Error('Không xác minh được reference audio và transcript đã đi vào VoxCPM2; dừng trước khi ghép video.');
+    if (clone && speechCues.length) await checkVoiceCoverage(voiceMetricsData, profiles, speechCues);
     voiceMetricsData.cues_skipped_no_speech = checkpoint.cues.length - speechCues.length;
     // Free GPU memory before Whisper unless warm reuse is explicitly selected.
     if (process.env.STUDIO_VOICE_KEEP_DURING_ASR !== '1') stopVoiceWorker();
@@ -442,7 +476,7 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     const postCloneVerificationElapsedSeconds = Number(((renderStarted - verificationStarted) / 1000).toFixed(2));
     signal?.throwIfAborted();
     // The remaining stages use FFmpeg only. The caller may release the AI lane.
-    onRenderReady();
+    const renderHandedOff = onRenderReady() === true;
     progress(75, 'Đang ghép giọng Việt, nhạc nền và video');
     const args = ['-nostdin', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-i', file, '-i', checkpoint.backgroundAudio, '-i', voiceTrack, '-filter_complex', '[1:a]volume=0.82[bg];[2:a]volume=1.08[vi];[bg][vi]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]', '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(checkpoint.duration), '-movflags', '+faststart', '-n', temp];
     await run('ffmpeg', args, { signal, timeout: 6 * 3600000, progress: seconds => progress(Math.min(99, 75 + Math.round(seconds / Math.max(checkpoint.duration, 1) * 24)), 'Đang ghép video') });
@@ -455,6 +489,8 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
     checkpoint.benchmark = {
       engine: clone ? 'VoxCPM2 multi-speaker voice cloning' : 'macOS say synthetic voice (not cloned)',
       voice: voiceMetricsData,
+      exportStartedAt,
+      renderHandedOff,
       voiceSynthesisElapsedSeconds,
       postCloneVerificationElapsedSeconds,
       muxElapsedSeconds,
@@ -465,10 +501,11 @@ export async function generateAutomaticDub(file, output, checkpoint, assignments
       fullDecodeVerified: fullDecode,
       videoStreamCopied: true,
       backgroundAudioPreserved: true,
-      measuredAt: new Date().toISOString(),
     };
     signal?.throwIfAborted();
     if (replace) await rename(temp, output); else await link(temp, output);
+    checkpoint.benchmark.measuredAt = new Date().toISOString();
+    checkpoint.benchmark.exportElapsedSeconds = Number(((performance.now() - exportStarted) / 1000).toFixed(3));
     await unlink(voiceTrack).catch(() => {});
     if (checkpoint.sourceAudio) await unlink(checkpoint.sourceAudio).catch(() => {});
     await rm(resolve(workDir, 'stems'), { recursive: true, force: true });

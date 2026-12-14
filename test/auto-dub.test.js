@@ -379,7 +379,7 @@ test('opt-in episode rendering releases the AI lane and cancel reaches handed-of
   video(root); video(root,'episode-02.mp4');
   const old=process.env.STUDIO_PARALLEL_EPISODES;
   process.env.STUDIO_PARALLEL_EPISODES='1';
-  let releaseFirst, enteredSecond=false;
+  let releaseFirst, enteredSecond=false, firstStarts=0;
   const firstRender=new Promise(resolve=>{releaseFirst=resolve;});
   const studio=createStudio(root,{
     speakerReady:()=>true,voiceReady:()=>true,
@@ -391,7 +391,7 @@ test('opt-in episode rendering releases the AI lane and cancel reaches handed-of
     },
     generateAutomaticDub:async(file,output,_cp,_assignments,_opts,{signal,onRenderReady})=>{
       if(file.endsWith('episode-01.mp4')){
-        onRenderReady(); await firstRender; signal.throwIfAborted();
+        firstStarts++; onRenderReady(); await firstRender; signal.throwIfAborted();
       }else{enteredSecond=true;onRenderReady();}
       writeFileSync(output,'test-render');
     },
@@ -408,6 +408,8 @@ test('opt-in episode rendering releases the AI lane and cancel reaches handed-of
     studio.continueDub({authorized:true,voiceAuthorized:true,jobId:ids[1]});
     await waitFor(studio,ids[1],['done']);
     assert.equal(enteredSecond,true);
+    assert.equal(firstStarts,1);
+    assert.equal(studio.snapshot().jobs.find(job=>job.id===ids[0]).status,'running');
     assert.ok(studio.snapshot().rendering.includes(ids[0]));
     studio.cancel(ids[0]);releaseFirst();
     await waitFor(studio,ids[0],['canceled']);
@@ -417,4 +419,62 @@ test('opt-in episode rendering releases the AI lane and cancel reaches handed-of
     if(old===undefined)delete process.env.STUDIO_PARALLEL_EPISODES;else process.env.STUDIO_PARALLEL_EPISODES=old;
     rmSync(root,{recursive:true,force:true});
   }
+});
+
+test('revoking a profile cancels its render while shutdown stops the other GPU task', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-render-revoke-'));
+  const old = process.env.STUDIO_PARALLEL_EPISODES;
+  process.env.STUDIO_PARALLEL_EPISODES = '1';
+  const entered = Promise.withResolvers();
+  const stopped = [];
+  const studio = createStudio(root, {
+    speakerReady: () => true, voiceReady: () => true,
+    prepareAutomaticDub: async (_file, _orig, _translated, _opts, { workDir }) => {
+      const folder = join(workDir, 'speaker-assets');
+      mkdirSync(folder, { recursive: true });
+      const path = join(folder, 'ref.wav');
+      writeFileSync(path, 'fixture');
+      const candidate = { candidate_id: 'c01', path, transcript: 'fixture', language: 'zh',
+        duration: 7, score: 94, issues: [], embedding: [1, 0] };
+      return { workDir, duration: 2, verifiedEngines: [],
+        speakers: [{ speaker_id: 'SPEAKER_00', reference: candidate, candidates: [candidate], turn_count: 1 }],
+        cues: [{ start: 0, end: 1, speakerId: 'SPEAKER_00', confidence: .95, text: 'Xin chào' }] };
+    },
+    generateAutomaticDub: async (file, _output, _cp, _assignments, _opts, { signal, onRenderReady }) => {
+      if (file.endsWith('first.mp4')) assert.equal(onRenderReady(), true);
+      else entered.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      stopped.push(file);
+      signal.throwIfAborted();
+    },
+  });
+  let closed = false;
+  t.after(async () => {
+    if (!closed) await studio.close();
+    if (old === undefined) delete process.env.STUDIO_PARALLEL_EPISODES;
+    else process.env.STUDIO_PARALLEL_EPISODES = old;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const jobs = [];
+  for (const media of ['first.mp4', 'second.mp4']) {
+    video(root, media);
+    const { id } = studio.enqueue({ authorized: true, media, kind: 'dub-auto' });
+    await waitFor(studio, id, ['needs_review']);
+    const review = await studio.reviewSpeaker({ authorized: true, voiceAuthorized: true,
+      jobId: id, speakerId: 'SPEAKER_00', action: 'approve', candidateId: 'c01' });
+    jobs.push({ jobId: id, profileId: review.speakers[0].assignment.profile_id, media });
+  }
+  for (const job of jobs) studio.continueDub({ authorized: true, voiceAuthorized: true, ...job });
+  await entered.promise;
+  await studio.revokeProfile({ authorized: true, ...jobs[0] });
+  assert.deepEqual(stopped, [join(root, 'first.mp4')]);
+  assert.equal(studio.snapshot().active, jobs[1].jobId);
+  assert.equal(studio.snapshot().rendering.length, 0);
+  await studio.close();
+  closed = true;
+  assert.deepEqual(stopped, [join(root, 'first.mp4'), join(root, 'second.mp4')]);
+  const db = new DatabaseSync(join(root, '.download-state/studio.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) AS n FROM studio_jobs WHERE status='canceled'").get().n, 2);
+  } finally { db.close(); }
 });
