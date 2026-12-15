@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { whisperEngine, whisperIdentity } from './ai-platform.js';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile, unlink, link, rename, copyFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -10,7 +10,7 @@ import { pendingQuality, applyVisualEvidence } from './episode-quality.js';
 import { createReadStream } from 'node:fs';
 import { addHybridSpeakerEvidence, alignCuesToSpeech, alignCuesToWords, chooseAlignedSpeakerCue, mapCuesToSpeakers, rankProfileMatches, rankSeriesProfileCentroids, referenceTranscriptIssues, speakerConfidenceThresholds, splitCueAtSpeakerChanges, temporalSpeakerCoverage, transcriptSimilarity } from './speakers.js';
 import { runVoice, stopVoiceWorker } from './voice-worker.js';
-import { atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
+import { separateAudio, atomicText, dubbingPythonPath, probe, pythonPath, run, speakerPythonPath, transcribe, voicePythonPath } from './studio-engine.js';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const trimText = text => String(text || '').trim();
@@ -53,7 +53,7 @@ async function transcribeCandidates(candidates, workDir, opts, { signal } = {}) 
   const input = resolve(workDir, 'reference-candidates.json');
   const output = resolve(workDir, 'reference-candidate-transcripts.json');
   const cachePath = resolve(workDir, 'reference-candidate-transcripts-cache.json');
-  const cacheKey = JSON.stringify({ model: opts.whisperModel, language: opts.source, items: items.map(({ candidate_key, path, size, mtimeMs }) => ({ candidate_key, path, size, mtimeMs })) });
+  const cacheKey = JSON.stringify({ model: whisperIdentity(opts.whisperModel), language: opts.source, items: items.map(({ candidate_key, path, size, mtimeMs }) => ({ candidate_key, path, size, mtimeMs })) });
   if (existsSync(cachePath)) {
     try { const cached = JSON.parse(await readFile(cachePath, 'utf8')); if (cached.cacheKey === cacheKey) return new Map((cached.results || []).map(item => [item.candidate_key || item.candidate_id, item])); } catch {}
   }
@@ -71,7 +71,7 @@ async function transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDi
     const { size, mtimeMs } = statSync(path);
     return { path, size, mtimeMs };
   });
-  const cacheKey = createHash('sha256').update(JSON.stringify({ algorithm: 'pcm-window-v2', model: opts.whisperModel, language: opts.source, audio: audioStats, targets })).digest('hex');
+  const cacheKey = createHash('sha256').update(JSON.stringify({ algorithm: 'pcm-window-v2', model: whisperIdentity(opts.whisperModel), language: opts.source, audio: audioStats, targets })).digest('hex');
   const cachePath = resolve(workDir, 'hybrid-targeted-asr-cache.json');
   if (existsSync(cachePath)) {
     try {
@@ -144,14 +144,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   if (!await completeAudio(vocalsAudio) || !await completeAudio(backgroundAudio)) {
     await rm(stemDir, { recursive: true, force: true });
     progress(8, 'Demucs đang tách lời thoại và nhạc nền');
-    const mps = process.env.STUDIO_DEMUCS_DEVICE ? process.env.STUDIO_DEMUCS_DEVICE === 'mps' : spawnSync(dubbingPythonPath(), ['-c', 'import torch; raise SystemExit(0 if torch.backends.mps.is_available() else 1)'], { stdio: 'ignore', timeout: 10000 }).status === 0;
-    const args = ['-m', 'demucs', '--two-stems', 'vocals', '--device', mps ? 'mps' : 'cpu', '--name', 'htdemucs', '--out', stemDir, sourceAudio];
-    try { await run(dubbingPythonPath(), args, { signal, timeout: 6 * 3600000 }); }
-    catch (error) {
-      if (!mps || signal?.aborted) throw error;
-      await rm(stemDir, { recursive: true, force: true });
-      await run(dubbingPythonPath(), ['-m', 'demucs', '--two-stems', 'vocals', '--device', 'cpu', '--name', 'htdemucs', '--out', stemDir, sourceAudio], { signal, timeout: 6 * 3600000 });
-    }
+    await separateAudio(sourceAudio, stemDir, signal, progress);
   }
   if (!existsSync(vocalsAudio) || !existsSync(backgroundAudio)) throw Error('Demucs không tạo đủ track lời thoại và nhạc nền.');
 
@@ -168,7 +161,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   else {
     await transcribe(sourceAudio, originalSubtitle, opts, { signal, progress: p => progress(35 + Math.round(p * 0.18), 'MLX Whisper đang nhận diện lời thoại') });
     sourceCues = parseSrt(await readFile(originalSubtitle, 'utf8'));
-    verifiedEngines.push('mlx-whisper');
+    verifiedEngines.push(whisperEngine);
   }
   const sourceOrder = sourceCues.map((sourceCue, index) => ({ sourceCue, index })).sort((a, b) => a.sourceCue.start - b.sourceCue.start || a.sourceCue.end - b.sourceCue.end || a.index - b.index);
   sourceCues = sourceOrder.map(item => item.sourceCue);
@@ -184,7 +177,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     }));
   });
   const candidateTranscripts = await transcribeCandidates(referenceCandidates, workDir, opts, { signal });
-  if (referenceCandidates.length) verifiedEngines.push('mlx-whisper');
+  if (referenceCandidates.length) verifiedEngines.push(whisperEngine);
   for (const speaker of analysis.speakers || []) {
     if (speaker.candidates?.length) {
       const evaluated = speaker.candidates.map(candidate => {
@@ -223,7 +216,8 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   const translationQuality = inspectTranslation(translated, 'vi');
   let speechSegments = [];
   let speechWords = [];
-  const sourceAsrPath = resolve(workDir, 'source-asr-word-chunks.json');
+  const asrKey = createHash('sha256').update(JSON.stringify([whisperIdentity(opts.whisperModel), opts.source])).digest('hex').slice(0, 16);
+  const sourceAsrPath = resolve(workDir, 'source-asr-word-chunks-' + asrKey + '.json');
   const exclusiveTurns = analysis.exclusive_turns || [];
   const threshold = speakerConfidenceThresholds();
   if (mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns }).some(cue => cue.speakerConfidenceStatus !== 'HIGH_CONFIDENCE')) {
@@ -238,7 +232,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
     const speechData = JSON.parse(await readFile(sourceAsrPath, 'utf8'));
     speechSegments = speechData.segments || [];
     speechWords = speechData.words || speechSegments.flatMap(segment => segment.words || []);
-    if (!verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
+    if (!verifiedEngines.includes(whisperEngine)) verifiedEngines.push(whisperEngine);
   }
   const originalMapping = mapCuesToSpeakers(sourceCues, analysis.turns || [], { exclusiveTurns });
   const proposedAlignment = speechWords.length ? alignCuesToWords(sourceCues, { segments: speechSegments, words: speechWords }) : alignCuesToSpeech(sourceCues, speechSegments);
@@ -256,7 +250,7 @@ export async function prepareAutomaticDub(file, originalSubtitle, translatedSubt
   const targetedResults = await transcribeReviewTargets(targets, sourceAudio, vocalsAudio, workDir, opts, {
     signal, progress: (p, text) => progress(52 + Math.round(p * 0.08), text),
   });
-  if (targetedResults.length && !verifiedEngines.includes('mlx-whisper')) verifiedEngines.push('mlx-whisper');
+  if (targetedResults.length && !verifiedEngines.includes(whisperEngine)) verifiedEngines.push(whisperEngine);
   const targetedByIndex = new Map();
   for (const item of targetedResults) {
     if (!targetedByIndex.has(item.index)) targetedByIndex.set(item.index, {});

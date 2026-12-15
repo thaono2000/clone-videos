@@ -70,6 +70,7 @@ class PipelineTests(unittest.TestCase):
             dub.fit_clips([task], self.root, 'ffmpeg', 'voxcpm2-multi', None, None, pcm)
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'Requires FFmpeg')
+    @patch("sys.platform", "darwin")
     def test_cold_dedup_mixed_models_warm_cache_repair_and_output_order(self):
         ref = self.root / 'tone.wav'
         tone(ref, .5, 300)
@@ -180,6 +181,7 @@ class VerificationTests(unittest.TestCase):
                        dict(avg_logprob=-1.01), dict(text='')]:
             self.assertIsNone(qa.simple_transcript(types.SimpleNamespace(**{**clean, **change}), 100))
 
+    @patch("sys.platform", "darwin")
     def test_batch_fallback_preserves_each_window_and_disables_broken_backend(self):
         try:
             import numpy

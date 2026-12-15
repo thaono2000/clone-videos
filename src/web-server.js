@@ -9,7 +9,7 @@ import { checkTools } from './download.js';
 import { randomBytes } from 'node:crypto';
 import { createService } from './web-service.js';
 const web=resolve(dirname(fileURLToPath(import.meta.url)),'../web');
-export function createWebServer({root=resolve(homedir(),'Downloads/video-downloader'),service=createService(root),studio:providedStudio}={}) {
+export function createWebServer({root=resolve(process.env.VIDEO_DOWNLOADER_ROOT||resolve(homedir(),'Downloads/video-downloader')),service=createService(root),studio:providedStudio}={}) {
   let studio=providedStudio;const getStudio=()=>studio??=createStudio(root);
   service.setCompletionHandler?.(job=>getStudio().enqueue({media:relative(root,job.file),kind:'pipeline',authorized:true,source:'zh',target:'vi',mode:'soft'}));
   const token=randomBytes(24).toString('hex');

@@ -229,6 +229,18 @@ def stitched_reference(audio_path, speaker, turns, work_dir, index, group=0, sta
     }
 
 
+def speaker_device():
+    if not sys.platform.startswith('linux'):
+        return 'cpu'
+    import torch
+    mode = os.getenv('STUDIO_SPEAKER_DEVICE', os.getenv('STUDIO_DEVICE', 'auto'))
+    if mode not in ('auto', 'cuda', 'cpu'):
+        raise ValueError('STUDIO_SPEAKER_DEVICE phải là auto, cuda hoặc cpu.')
+    if mode == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('Torch chưa có CUDA. Kiểm tra driver và npm run setup:speakers.')
+    return 'cuda' if mode != 'cpu' and torch.cuda.is_available() else 'cpu'
+
+
 def diarize(audio_path, output_dir):
     token = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN')
     if not token:
@@ -243,8 +255,10 @@ def diarize(audio_path, output_dir):
     from pyannote.audio import Pipeline
 
     pipeline = Pipeline.from_pretrained('pyannote/speaker-diarization-community-1', token=token)
-    device = 'cpu'
-    if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+    device = speaker_device()
+    if device == 'cuda':
+        pipeline.to(torch.device(device))
+    elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
         try:
             pipeline.to(torch.device('mps'))
             device = 'mps'
@@ -267,7 +281,9 @@ def diarize(audio_path, output_dir):
     exclusive_annotation = getattr(result, 'exclusive_speaker_diarization', None)
     exclusive_turns = serialize(exclusive_annotation)
     del pipeline, result, annotation
-    if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     return turns, exclusive_turns, device
 
@@ -288,7 +304,7 @@ def embeddings(speakers, output_dir):
     from speechbrain.inference.speaker import SpeakerRecognition
 
     cache = Path(os.environ.get('SPEECHBRAIN_CACHE', Path.home() / '.cache/speechbrain/spkrec-ecapa-voxceleb'))
-    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': 'cpu'})
+    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': speaker_device()})
     for speaker, reference, audio_path in candidates:
         signal, sample_rate = torchaudio.load(audio_path)
         if sample_rate != 16000:
@@ -304,7 +320,9 @@ def embeddings(speakers, output_dir):
     for speaker, _, _ in candidates:
         speaker['embedding_verified'] = bool(speaker.get('embedding') or any(c.get('embedding') for c in speaker.get('candidates', [])))
     del verifier
-    if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
 
 
@@ -314,7 +332,7 @@ def embed_audio_spans(audio_path, spans):
     from speechbrain.inference.speaker import SpeakerRecognition
 
     cache = Path(os.environ.get('SPEECHBRAIN_CACHE', Path.home() / '.cache/speechbrain/spkrec-ecapa-voxceleb'))
-    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': 'cpu'})
+    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': speaker_device()})
     waveform, sample_rate = torchaudio.load(str(audio_path))
     if waveform.size(0) > 1:
         waveform = waveform.mean(dim=0, keepdim=True)
@@ -332,7 +350,9 @@ def embed_audio_spans(audio_path, spans):
         vector = verifier.encode_batch(clip).detach().cpu().reshape(-1).tolist()
         result.append([round(float(value), 8) for value in vector])
     del verifier
-    if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     return result
 
@@ -343,7 +363,7 @@ def compare_voice_pairs(pairs):
     from speechbrain.inference.speaker import SpeakerRecognition
 
     cache = Path(os.environ.get('SPEECHBRAIN_CACHE', Path.home() / '.cache/speechbrain/spkrec-ecapa-voxceleb'))
-    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': 'cpu'})
+    verifier = SpeakerRecognition.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir=str(cache), run_opts={'device': speaker_device()})
 
     def encode(path):
         waveform, sample_rate = torchaudio.load(str(path))
@@ -378,7 +398,9 @@ def compare_voice_pairs(pairs):
             'manual_listening_required': True,
         })
     del verifier
-    if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     return results
 
@@ -451,7 +473,7 @@ def main():
         reference_audio, turns_path, work_dir, output_path = map(Path, sys.argv[2:])
         turns = json.loads(turns_path.read_text(encoding='utf-8'))
         speakers = select_speaker_candidates(reference_audio, turns, work_dir)
-        result = {'speaker_count': len(speakers), 'turns': turns, 'speakers': speakers, 'embedding_device': 'cpu', 'speechbrain_verified': any(s.get('embedding_verified') for s in speakers)}
+        result = {'speaker_count': len(speakers), 'turns': turns, 'speakers': speakers, 'embedding_device': speaker_device(), 'speechbrain_verified': any(s.get('embedding_verified') for s in speakers)}
         temporary = output_path.with_name(output_path.name + '.tmp')
         temporary.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
         temporary.replace(output_path)
@@ -494,7 +516,7 @@ def main():
     turns, exclusive_turns, device = diarize(audio_path, work_dir)
     speakers = select_speaker_candidates(reference_audio, turns, work_dir)
     speaker_ids = sorted({turn['speaker_id'] for turn in turns})
-    output = {'speaker_count': len(speaker_ids), 'turns': turns, 'exclusive_turns': exclusive_turns, 'exclusive_diarization_verified': bool(exclusive_turns), 'speakers': speakers, 'diarization_device': device, 'embedding_device': 'cpu', 'pyannote_verified': True, 'speechbrain_verified': any(s.get('embedding_verified') for s in speakers)}
+    output = {'speaker_count': len(speaker_ids), 'turns': turns, 'exclusive_turns': exclusive_turns, 'exclusive_diarization_verified': bool(exclusive_turns), 'speakers': speakers, 'diarization_device': device, 'embedding_device': speaker_device(), 'pyannote_verified': True, 'speechbrain_verified': any(s.get('embedding_verified') for s in speakers)}
     temporary = output_path.with_name(output_path.name + '.tmp')
     temporary.write_text(json.dumps(output, ensure_ascii=False), encoding='utf-8')
     temporary.replace(output_path)
@@ -504,6 +526,13 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        # Release the entire CUDA context before retrying the same stage once.
+        if (sys.platform.startswith('linux') and isinstance(error, RuntimeError)
+                and os.getenv('STUDIO_SPEAKER_DEVICE', os.getenv('STUDIO_DEVICE', 'auto')) == 'auto'
+                and any(term in str(error).lower() for term in ('cuda', 'cudnn', 'cublas'))):
+            print('Pyannote/ECAPA gặp lỗi GPU, thử lại trên CPU.', file=sys.stderr)
+            os.environ['STUDIO_SPEAKER_DEVICE'] = 'cpu'
+            os.execv(sys.executable, [sys.executable, *sys.argv])
         message = re.sub(r'https?://[^\s"\'<>]+', '[URL]', str(error))
         print(message, file=sys.stderr)
         sys.exit(1)

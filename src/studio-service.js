@@ -1,3 +1,4 @@
+import { whisperEngine, voiceEngine } from './ai-platform.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readdirSync, statSync, lstatSync, existsSync, realpathSync, readFileSync } from 'node:fs';
 import { copyFile, readFile, unlink, mkdir } from 'node:fs/promises';
@@ -41,7 +42,7 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
  function getAsset(rel,variant='video'){const f=mediaPath(rel),s=subtitles(f);const file=({video:f,original:s.original,translated:s.translated,soft:f+'.studio-soft.mp4',burn:f+'.studio-burn.mp4',dub:f+'.studio-dub.mp4'})[variant];if(!file||!regular(file))throw Error('File chưa tồn tại.');return file;}
  function queuePaused(){return db.prepare("SELECT value FROM studio_controls WHERE key='queue_paused'").get()?.value==='1';}
  function batchSummaries(){const groups=new Map();for(const row of db.prepare('SELECT batch_id,media,status,percent,detail FROM studio_jobs WHERE batch_id IS NOT NULL ORDER BY created').all()){if(!groups.has(row.batch_id))groups.set(row.batch_id,{id:row.batch_id,total:0,queued:0,running:0,needsReview:0,done:0,failed:0,canceled:0,pending:0,failures:[]});const batch=groups.get(row.batch_id);batch.total++;const key=row.status==='needs_review'?'needsReview':row.status;if(Object.hasOwn(batch,key))batch[key]++;if(row.status==='failed')batch.failures.push({media:row.media,reason:row.detail});}return [...groups.values()].slice(-20).reverse();}
- function snapshot(){return {root,library:library(),jobs:db.prepare('SELECT id,media,kind,status,percent,detail,stage,created,updated,batch_id AS batchId FROM studio_jobs ORDER BY created DESC LIMIT 200').all(),batches:batchSummaries(),queuePaused:queuePaused(),active:active?.id||[...rendering.values()][0]?.id||null,rendering:[...rendering.values()].map(task=>task.id)};}
+ function snapshot(){return {platform:process.platform,root,library:library(),jobs:db.prepare('SELECT id,media,kind,status,percent,detail,stage,created,updated,batch_id AS batchId FROM studio_jobs ORDER BY created DESC LIMIT 200').all(),batches:batchSummaries(),queuePaused:queuePaused(),active:active?.id||[...rendering.values()][0]?.id||null,rendering:[...rendering.values()].map(task=>task.id)};}
  function saveCheckpoint(id,stage,value){db.prepare('UPDATE studio_jobs SET stage=?,checkpoint=?,updated=? WHERE id=?').run(stage,JSON.stringify(value),new Date().toISOString(),id);}
  function seriesId(rel){const file=mediaPath(rel),folder=relative(root,dirname(file));return shortHash(folder==='Imported'?relative(root,file):(folder||relative(root,file)));}
  function markVerified(engine,details=''){db.prepare('INSERT INTO studio_engine_checks VALUES (?,?,?) ON CONFLICT(engine) DO UPDATE SET verified_at=excluded.verified_at,details=excluded.details').run(engine,new Date().toISOString(),String(details).slice(0,300));}
@@ -101,6 +102,7 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
       cp.replaceOutput=false;saveCheckpoint(j.id,'done',cp);
       if(opts.tts==='linh')markVerified('macos-say','Explicit local synthetic voice selected; this is not voice cloning.');else{
        const models=(cp.benchmark?.voice?.model_metrics||[]).filter(row=>row.generation_calls>0).map(row=>row.model);
+       if(models.some(model=>model.startsWith('VoxCPM2-GGUF-Q8_0/')))markVerified('voxcpm2-gguf','VoxCPM2 GGUF generated mapped segments with reference audio and transcript.');
        if(models.some(model=>model.endsWith('VoxCPM2-4bit')))markVerified('voxcpm2','VoxCPM2 4-bit generated mapped speaker segments with reference audio and transcript.');
        if(models.some(model=>model.endsWith('VoxCPM2-8bit')))markVerified('voxcpm2-8bit','VoxCPM2 8-bit generated mapped speaker segments with reference audio and transcript.');
       }markVerified('demucs','Demucs separated vocals/background.');markVerified('ffmpeg','FFmpeg mixed and muxed the dubbed video.');
@@ -121,9 +123,9 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
       signal.throwIfAborted();const stage=stages[i],progress=(p,d)=>update(j.id,'running',Math.min(99,Math.round((i+Math.max(0,Math.min(100,p)/100))/stages.length*100)),d);
       progress(0,stage);const output=stage==='transcribe'?s.original:stage==='translate'?s.translated:stage==='dub'?file+'.studio-dub.mp4':file+`.studio-${opts.mode}.mp4`;
       if(regular(output)){if(j.kind==='pipeline'){progress(100,'Bỏ qua file đã tồn tại');continue;}throw Error('File đầu ra đã tồn tại; không ghi đè.');}
-      if(stage==='transcribe'){await engines.transcribe(file,output,opts,{signal,progress});markVerified('mlx-whisper',opts.whisperModel);}
+      if(stage==='transcribe'){await engines.transcribe(file,output,opts,{signal,progress});markVerified(whisperEngine,opts.whisperModel);}
       else if(stage==='translate'){await engines.translate(s.original,output,opts,{signal,progress});markVerified('ollama',opts.model);}
-      else if(stage==='dub'){await engines.dubVideo(file,s.translated,output,opts,{signal,progress});markVerified('demucs','Demucs split vocals/background.');markVerified(opts.tts==='linh'?'macos-say':'voxcpm2','Voice generation succeeded.');}
+      else if(stage==='dub'){await engines.dubVideo(file,s.translated,output,opts,{signal,progress});markVerified('demucs','Demucs split vocals/background.');markVerified(opts.tts==='linh'?'macos-say':voiceEngine,'Voice generation succeeded.');}
       else{await engines.exportVideo(file,regular(s.translated)?s.translated:s.original,output,opts,{signal,progress});markVerified('ffmpeg','Video export succeeded.');}
      }
      update(j.id,'done',100,'Hoàn tất');
@@ -319,7 +321,7 @@ export function createStudio(root,deps={}){root=resolve(root);mkdirSync(resolve(
   const text=String(b.text||'Xin chào. Đây là giọng thử tiếng Việt.').trim();if(!text||text.length>200)throw Error('Câu nghe thử phải từ 1 đến 200 ký tự.');
   const folder=resolve(root,'.download-state','voice-library','previews');await mkdir(folder,{recursive:true});const output=resolve(folder,`${id}.wav`);
   const result=await withVoicePreview(()=>engines.previewAutomaticVoice({id:profile.id,referenceAudio:safeProfileAudio(profile.id),referenceText:profile.reference_text},text,output,{cacheDir:resolve(root,'.download-state','dubbing','cache')}));
-  if(result?.metrics?.generation_calls>0)markVerified('voxcpm2','VoxCPM2 generated preview with reference audio and reference transcript; ECAPA diagnostic completed.');
+  if(result?.metrics?.generation_calls>0)markVerified(voiceEngine,'VoxCPM2 generated preview with reference audio and reference transcript; ECAPA diagnostic completed.');
   return {url:`/api/studio/voice-preview?id=${encodeURIComponent(id)}`,metrics:result?.metrics||null,verification:result?.verification||null};
  }
  async function previewSpeakerCandidate(b){

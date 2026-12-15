@@ -5,7 +5,7 @@ from pathlib import Path
 from contextlib import ExitStack
 
 def transcribe_targets(manifest, model, language):
-    import mlx_whisper
+    import asr_runtime
     import numpy as np
     tracks=manifest.get('tracks') or {}
     if set(tracks)!={'source','vocals'}:raise ValueError('Hybrid ASR requires source and vocals')
@@ -29,7 +29,7 @@ def transcribe_targets(manifest, model, language):
                     f.setpos(first);audio=np.frombuffer(f.readframes(max(0,last-first)),dtype='<i2').astype(np.float32)/32768
                     opts={'path_or_hf_repo':model,'task':'transcribe','verbose':False,'word_timestamps':True,'condition_on_previous_text':False}
                     if language!='auto':opts['language']=language
-                    decoded=mlx_whisper.transcribe(audio,**opts) if audio.size else {'segments':[],'language':language}
+                    decoded=asr_runtime.transcribe(audio,**opts) if audio.size else {'segments':[],'language':language}
                     if len(cache)>=64:cache.pop(next(iter(cache)))
                     cache[key]=decoded
                 decoded=cache[key];words=[]

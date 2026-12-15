@@ -42,11 +42,11 @@ from pathlib import Path
 import sys
 sys.path.insert(0, 'scripts')
 from benchmark_audio_pipeline import tone
-from create_dub_audio import cache_key, file_hash
+from create_dub_audio import cache_key, model_config, file_hash
 root = Path(sys.argv[1])
 tone(root / 'background.wav', 1, 100)
 tone(root / 'ref.wav', 1, 300)
-key = cache_key('test', 'tone', file_hash(root / 'ref.wav'), 'tone', inference_timesteps=5)
+key = cache_key('test', 'tone', file_hash(root / 'ref.wav'), 'tone', model=model_config({})['model'], inference_timesteps=5)
 tone(root / ('test-' + key + '.wav'), .3, 400)
 `, root]);
   const profiles = { speaker: { id: 'test', referenceAudio: join(root, 'ref.wav'), referenceText: 'tone' } };

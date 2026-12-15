@@ -98,7 +98,7 @@ def speaker_first(cp, model, language, audio_kind='source'):
     if not turns:
         raise ValueError('Exclusive diarization missing; cannot safely run this experiment')
     duration=float(cp['duration']); windows=build_windows(turns,duration)
-    import mlx_whisper
+    import asr_runtime
     results=[]; empty=[]; started=time.perf_counter()
     with tempfile.TemporaryDirectory(prefix='speaker-first-') as folder:
         clip=Path(folder)/'clip.wav'
@@ -108,7 +108,7 @@ def speaker_first(cp, model, language, audio_kind='source'):
             subprocess.run(['ffmpeg','-nostdin','-v','error','-y','-ss',str(start),'-i',str(audio),'-t',str(end-start),'-ac','1','-ar','16000',str(clip)],check=True)
             opts=dict(path_or_hf_repo=model,task='transcribe',verbose=False,word_timestamps=True,condition_on_previous_text=False)
             if language!='auto': opts['language']=language
-            raw=mlx_whisper.transcribe(str(clip),**opts)
+            raw=asr_runtime.transcribe(str(clip),**opts)
             found=0
             for seg in raw.get('segments',[]):
                 words=[]

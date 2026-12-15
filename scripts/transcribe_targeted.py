@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def transcribe_targets(manifest, model, language):
-    import mlx_whisper
+    import asr_runtime
 
     tracks = manifest.get('tracks') or {}
     if set(tracks) != {'source', 'vocals'}:
@@ -38,7 +38,7 @@ def transcribe_targets(manifest, model, language):
                 }
                 if language != 'auto':
                     options['language'] = language
-                decoded = mlx_whisper.transcribe(str(clip), **options)
+                decoded = asr_runtime.transcribe(str(clip), **options)
                 words = []
                 for segment in decoded.get('segments', []):
                     for word in segment.get('words') or []:

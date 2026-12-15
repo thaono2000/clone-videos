@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run real VoxCPM2 4-bit zero-shot TTS without cloning a person's voice."""
+"""Run a synthetic speech check on the native VoxCPM2 backend."""
 import array
 import json
 import resource
@@ -8,6 +8,11 @@ import tempfile
 import time
 import wave
 from pathlib import Path
+
+if sys.platform.startswith("linux"):
+    from runpy import run_path
+    run_path(str(Path(__file__).with_name("verify-linux.py")), run_name="__main__")
+    sys.exit(0)
 
 import mlx.core as mx
 from mlx_audio.audio_io import write as audio_write

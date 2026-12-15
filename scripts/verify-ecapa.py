@@ -7,7 +7,7 @@ import time
 import tempfile
 from pathlib import Path
 
-from speaker_pipeline import embeddings
+from speaker_pipeline import embeddings, speaker_device
 
 
 def main():
@@ -26,12 +26,12 @@ def main():
     print(json.dumps({
         'status': 'passed',
         'engine': 'speechbrain-ecapa-voxceleb',
-        'device': 'cpu',
+        'device': speaker_device(),
         'embeddingDimensions': len(vector),
         'seconds': round(time.perf_counter() - started, 2),
         'cpuSeconds': round(usage.ru_utime + usage.ru_stime, 2),
         'peakRssMiB': round(usage.ru_maxrss / rss_scale, 1),
-        'fixture': 'macOS built-in speech synthesis; no external speaker',
+        'fixture': 'Local synthetic speech synthesis; no external speaker',
     }))
 
 

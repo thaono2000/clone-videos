@@ -1,3 +1,4 @@
+import { whisperEngine } from './ai-platform.js';
 import { createHash } from 'node:crypto';
 
 const overlapSeconds = (a, b) => Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
@@ -157,7 +158,7 @@ export function alignCuesToSpeech(cues, segments, { maxOffset = 12, minimumSimil
       ...cue,
       start: best.start,
       end: best.end,
-      alignment: { method: 'mlx-whisper', score: Number(best.similarity.toFixed(3)), segmentIndex: best.index, originalStart: cue.start, originalEnd: cue.end },
+      alignment: { method: whisperEngine, score: Number(best.similarity.toFixed(3)), segmentIndex: best.index, originalStart: cue.start, originalEnd: cue.end },
     };
   });
 }
@@ -204,7 +205,7 @@ export function alignCuesToWords(cues, segments, { maxOffset = 12, minimumSimila
       start: best.first.start,
       end: best.last.end,
       alignment: {
-        method: 'mlx-whisper-word', level: 'word', score: Number(best.similarity.toFixed(3)),
+        method: whisperEngine + '-word', level: 'word', score: Number(best.similarity.toFixed(3)),
         originalStart: cue.start, originalEnd: cue.end, wordStartIndex: best.start, wordEndIndex: best.end,
         matchedWords,
       },
@@ -218,7 +219,7 @@ export function alignCuesToWords(cues, segments, { maxOffset = 12, minimumSimila
     const after = anchors.find(anchor => anchor.index > index);
     if (!before || !after || Math.abs(center - before.center) > 8 || Math.abs(after.center - center) > 8 || Math.abs(before.delta - after.delta) > 1.5) return cue;
     const delta = (before.delta + after.delta) / 2;
-    return { ...cue, start: cue.start + delta, end: cue.end + delta, alignment: { method: 'mlx-whisper-neighbor-offset', level: 'neighbor-offset', score: 0.72, delta: Number(delta.toFixed(3)), beforeCueIndex: before.index, afterCueIndex: after.index, originalStart: cue.start, originalEnd: cue.end } };
+    return { ...cue, start: cue.start + delta, end: cue.end + delta, alignment: { method: whisperEngine + '-neighbor-offset', level: 'neighbor-offset', score: 0.72, delta: Number(delta.toFixed(3)), beforeCueIndex: before.index, afterCueIndex: after.index, originalStart: cue.start, originalEnd: cue.end } };
   });
 }
 

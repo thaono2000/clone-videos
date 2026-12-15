@@ -150,6 +150,19 @@ function renderLibrary(force = false) {
 }
 
 function renderStudio(state) {
+  if (state.platform === 'linux' && studioState?.platform !== 'linux') {
+    for (const option of $('aiWhisper').options) {
+      const model = option.value;
+      option.value = model;
+      option.textContent = model.replace('mlx-community/whisper-', 'Faster Whisper ').replace(/-mlx$/, '');
+    }
+    $('aiTts').querySelector('[value="linh"]')?.remove();
+    $('aiTts').options[0].textContent = 'VoxCPM2 GGUF Q8 (clone mẫu giọng)';
+    for (const option of $('aiTtsMode').options) {
+      option.textContent = option.value === 'fast' ? 'Fast — Q8 / 5 bước' :
+        option.value === 'quality' ? 'Quality — Q8 / 7 bước' : 'Adaptive — mặc định Q8 / 7 bước';
+    }
+  }
   studioState = state; renderLibrary();
   const pauseButton = $('studioQueuePause');
   pauseButton.textContent = state.queuePaused ? 'Tiếp tục hàng đợi AI' : 'Tạm dừng sau tác vụ đang chạy';
@@ -218,6 +231,7 @@ function engineWord(state) {
 function renderEngineHealth(health) {
   const panel = $('engineHealth'); panel.replaceChildren();
   const labels = { mlxWhisper: 'MLX Whisper', ollama: 'Ollama / Qwen3 8B', demucs: 'Demucs', pyannote: 'Pyannote Community-1', speechbrain: 'SpeechBrain ECAPA', voxcpm2: 'VoxCPM2 MLX 4-bit', voxcpm2EightBit: 'VoxCPM2 MLX 8-bit (tùy chọn)', ffmpeg: 'FFmpeg / FFprobe' };
+  if (health.platform === 'linux') Object.assign(labels, { mlxWhisper: 'Faster Whisper', voxcpm2: 'VoxCPM2 GGUF Q8' });
   for (const [key, state] of Object.entries(health.engines || {})) {
     const row = elem('div', undefined, 'engine-status');
     row.append(elem('strong', labels[key] || key), elem('span', engineWord(state), state.ready ? 'engine-ready' : 'muted'), elem('small', state.details || ''));
@@ -278,6 +292,11 @@ function renderSpeakerCards(review) {
     const modelLabel = elem('label', 'Model clone cho speaker này');
     const modelSelect = elem('select'); modelSelect.dataset.speakerModel = 'true';
     modelSelect.append(new Option('Theo chế độ chung', 'auto'), new Option('VoxCPM2 4-bit', '4bit'), new Option('VoxCPM2 8-bit', '8bit'));
+    if (studioState?.platform === 'linux') {
+      modelSelect.options[1].textContent = '4-bit chỉ dùng trên Mac — chọn Auto';
+      modelSelect.options[1].disabled = true;
+      modelSelect.options[2].textContent = 'VoxCPM2 GGUF Q8';
+    }
     modelSelect.value = review.draftSpeakerModels?.[speaker.speakerId] || review.reviewDraft?.speakerModels?.[speaker.speakerId] || speaker.model || 'auto'; modelSelect.addEventListener('change', markReviewDraftDirty); modelLabel.append(modelSelect); card.append(modelLabel);
     const candidates = speaker.candidates?.length ? speaker.candidates : (speaker.reference ? [speaker.reference] : []);
     const issueLabels = { too_little_speech: 'ít lời nói', transcript_too_short: 'transcript mẫu quá ngắn', transcript_language_mismatch: 'sai ngôn ngữ nhận diện', transcript_duration_mismatch: 'độ dài transcript không khớp audio', transcript_rate_mismatch: 'tốc độ transcript bất thường', clipping: 'âm thanh bị méo', overlap: 'lời nói chồng nhau', too_quiet: 'âm lượng thấp', too_noisy: 'nhiễu nền cao', duration: 'độ dài không phù hợp' };

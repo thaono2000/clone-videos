@@ -1,0 +1,37 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index e9a6443..6dadb4e 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -516,3 +516,2 @@ namespace GGUFMeta {
+     template bool llama_model_loader::get_key_or_arr<std::array<int, 4>>(enum llm_kv kid, std::array<int, 4> & result, uint32_t n, bool required);
+-    template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
+     template bool llama_model_loader::get_key_or_arr<std::array<float, 512>>(enum llm_kv kid, std::array<float, 512> & result, uint32_t n, bool required);
+diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
+index 1360ccd..0ab8420 100644
+--- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
++++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
+@@ -1807,3 +1807,4 @@ std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string
+                                                              const std::vector<float> &    prompt_wav,
+-                                                             const VoxCPM2GenerateParams & params) {
++                                                             const VoxCPM2GenerateParams & params,
++                                                             std::vector<float> * prompt_cache) {
+     // Continuation-mode voice cloning (Python voxcpm2.py:589-623 / 668-676).
+@@ -1822,3 +1823,7 @@ std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string
+     // VAE-encode the prompt audio with the existing reference-audio encoder.
+-    std::vector<float> prompt_feat = encode_reference_audio(prompt_wav, params.reference_sample_rate);
++    std::vector<float> temporary;
++    auto & prompt_feat = prompt_cache ? *prompt_cache : temporary;
++    if (prompt_feat.empty()) {
++        prompt_feat = encode_reference_audio(prompt_wav, params.reference_sample_rate);
++    }
+     if (prompt_feat.empty()) {
+diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.h b/tools/omni/voxcpm2/voxcpm2_runtime.h
+index bb0cc6f..4f3ccfd 100644
+--- a/tools/omni/voxcpm2/voxcpm2_runtime.h
++++ b/tools/omni/voxcpm2/voxcpm2_runtime.h
+@@ -155,3 +155,4 @@ struct VoxCPM2Runtime {
+                                                     const std::vector<float> &    prompt_wav,
+-                                                    const VoxCPM2GenerateParams & params = {});
++                                                    const VoxCPM2GenerateParams & params = {},
++                                                    std::vector<float> * prompt_cache = nullptr);
+     bool                 generate_tokens_streaming(const std::vector<int32_t> &      token_ids,

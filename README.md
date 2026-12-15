@@ -2,6 +2,34 @@
 
 Ứng dụng local cho nội dung bạn có quyền tải và xử lý. Bản v1.0 nâng cấp trực tiếp từ Video Downloader v0.3.0; giữ nguyên thư mục video, cơ sở dữ liệu download và CLI. Web UI + API + persistent queue + AI subtitle + export + lồng tiếng local.
 
+## Ubuntu x86_64
+
+Dùng Node.js từ 22.13 và Python 3.11–3.13. Các lệnh dưới đây dành cho Ubuntu 24.04 với Python 3.12. Chạy ở thư mục repo. Nếu muốn dùng NVIDIA, kiểm tra `nvidia-smi` và `nvcc --version` trước khi cài. Bộ cài không thay driver hệ thống.
+
+```bash
+sudo apt update
+sudo apt install -y build-essential git curl ffmpeg libsndfile1 python3-venv python3-dev
+npm install
+npm run setup:ubuntu
+npm run web:fast
+```
+
+Mở [Studio](http://127.0.0.1:4173). Cài thêm trình duyệt bằng `npm run setup` nếu cần tải video từ web. Nếu dùng bản Python riêng, chạy `PYTHON_BIN=python3.12 npm run setup:ubuntu`. Có thể cài lại từng phần bằng `setup:ai`, `setup:dubbing`, `setup:speakers` hoặc `setup:voxcpm` qua npm.
+
+### Khi cần tự động phân vai và dịch
+
+- Để phân vai, chấp nhận điều khoản [Pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) rồi chạy `.speaker-venv/bin/hf auth login`. Không ghi token vào repo. Nếu đã có SRT tiếng Việt và chỉ cần lồng một giọng thì có thể bỏ qua bước phân vai.
+- Để dịch, cài và khởi động [Ollama](https://ollama.com/download/linux) rồi chạy `npm run setup:ollama` để tải Qwen3 8B. Bỏ qua nếu đã có phụ đề dịch.
+- Chọn mẫu giọng bạn có quyền sử dụng và nhập đúng lời trong mẫu. Kiểm tra vai, thời gian và lời thoại trước khi xuất. Với dự án từ Mac, chuyển các nhân vật đã cố định MLX 4-bit sang Auto hoặc 8-bit.
+
+### GPU 6 GB và kiểm thử
+
+- Bắt đầu với Whisper small, VoxCPM2 Fast (GGUF Q8, 5 bước) và `npm run web:fast`. Mỗi bước AI dùng một tiến trình riêng. Khi xuất, worker giữ model cho các câu trong cùng lượt và lưu tối đa tám mẫu đã mã hóa trong RAM. Tránh `web:warm` khi VRAM hạn chế.
+- Bộ cài chọn Torch CUDA 12.6 khi `nvidia-smi` thấy GPU. Để tăng tốc VoxCPM2 cần thêm CUDA Toolkit có `nvcc`. Nếu thiếu, bộ cài tự động build VoxCPM2 cho CPU. Sau khi cài Toolkit, chạy `STUDIO_DEVICE=cuda npm run setup:voxcpm` để yêu cầu build GPU và kiểm tra runtime. Hai file [GGUF](https://huggingface.co/DennisHuang648/VoxCPM2-GGUF) khoảng 3,55 GB được xác minh SHA-256. Repo dùng [llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omni) ở bản cố định và biên dịch cục bộ.
+- Bấm **Kiểm tra AI** để xem thiết bị của Whisper và VoxCPM2. Nếu thiếu VRAM, thử `STUDIO_GPU_LAYERS=8 npm run web:fast` (mặc định 16 lớp BaseLM) hoặc `STUDIO_TTS_DEVICE=cpu npm run web:fast`. Để chạy hoàn toàn trên CPU, đặt `STUDIO_DEVICE=cpu` trước cả lệnh cài và lệnh chạy. Chế độ tự động có thể thử lại trên CPU khi CUDA lỗi. Khi yêu cầu `cuda` rõ ràng, lỗi sẽ được báo.
+- `npm run test:ubuntu` dùng dữ liệu tổng hợp để kiểm tra Demucs, Whisper, ECAPA, VoxCPM2, việc dùng lại mẫu giọng và MP4 H.264/AAC. Cần FFmpeg có bộ lọc `flite`. Lần đầu có thể mất vài phút để tải model và chạy thử. Kiểm tra này không đánh giá chất lượng giọng, phân vai hay bản dịch.
+- `npm run check:ai` đọc trạng thái mà không khởi động lại hàng đợi. Lệnh có thể trả mã 1 nếu chưa chạy suy luận thật cho đủ engine, chưa có Ollama hoặc chưa đăng nhập Pyannote. Dùng `npm run test:voxcpm` để kiểm tra riêng quá trình tạo giọng và ghép MP4.
+
 ## Yêu cầu (Mac Apple Silicon)
 
 - macOS arm64, Node.js >=22.13, FFmpeg/FFprobe, Chromium Playwright.
@@ -134,7 +162,7 @@ Tab **Thư viện & AI Studio** liệt kê tối đa 1500 file video từ thư m
 | MLX Whisper chưa cài | `brew install python@3.12` rồi `npm run setup:ai` |
 | Ollama không kết nối | mở Ollama hoặc `ollama serve` |
 | Ollama HTTP lỗi model | `ollama pull qwen3:8b`, kiểm tra `ollama list`, chọn đúng model local |
-| Demucs chưa cài | chạy `npm run setup:dubbing`; cần macOS và Python 3.9 trở lên |
+| Demucs chưa cài | chạy `npm run setup:dubbing` theo hệ điều hành |
 | VoxCPM2 chưa cài | `brew install python@3.12` rồi `npm run setup:voxcpm`; cần Apple Silicon |
 | Pyannote / ECAPA chưa cài | `npm run setup:speakers` |
 | Pyannote báo chưa đăng nhập | chấp nhận model terms rồi chạy `hf auth login`; token được đọc từ local Hugging Face cache |

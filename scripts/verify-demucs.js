@@ -1,3 +1,4 @@
+import { separateAudio } from '../src/studio-engine.js';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,9 +18,8 @@ const run = (command, args) => {
 try {
   const input = join(root, 'synthetic.wav'), out = join(root, 'stems');
   run('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=10', '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=44100:duration=10', '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest', '-ac', '2', '-c:a', 'pcm_s16le', input]);
-  const mps = spawnSync(python, ['-c', 'import torch; raise SystemExit(0 if torch.backends.mps.is_available() else 1)'], { stdio: 'ignore', timeout: 15000 }).status === 0;
-  const device = mps ? 'mps' : 'cpu', started = performance.now();
-  run(python, ['-m', 'demucs', '--two-stems', 'vocals', '--device', device, '--name', 'htdemucs', '--out', out, input]);
+  const started = performance.now();
+  const device = await separateAudio(input, out);
   const elapsed = Number(((performance.now() - started) / 1000).toFixed(2));
   const vocals = join(out, 'htdemucs', 'synthetic', 'vocals.wav');
   const background = join(out, 'htdemucs', 'synthetic', 'no_vocals.wav');

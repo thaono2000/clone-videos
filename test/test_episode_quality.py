@@ -1,6 +1,7 @@
 import importlib.util, pathlib, unittest, sys, types, tempfile, wave, shutil
 from unittest.mock import patch
 ROOT=pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 def load(name):
     spec=importlib.util.spec_from_file_location(name, ROOT/'scripts'/f'{name}.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 v=load('verify_dub_track');fast=load('transcribe_targeted_fast')
@@ -15,6 +16,7 @@ class TestQuality(unittest.TestCase):
         r=v.verify([{'start':0,'end':1,'text':'a'},{'start':0.5,'end':1.5,'text':'b'}],2,lambda a,b: self.fail('overlap ASR called'))
         self.assertEqual(r['review'],2)
     @unittest.skipUnless(shutil.which('ffmpeg'),'ffmpeg required')
+    @patch("sys.platform", "darwin")
     def test_fast_targeted_windows(self):
         try:import numpy
         except ImportError:self.skipTest('numpy required')

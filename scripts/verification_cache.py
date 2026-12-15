@@ -12,20 +12,24 @@ MAX_BYTES = 16 * 1024 * 1024
 
 def pinned_model(model):
     """Return a local HF snapshot and stable namespace, or disable disk reuse."""
+    original = model
     try:
         from huggingface_hub import snapshot_download
+        import asr_runtime
+        model = asr_runtime.model_id(model)
+        packages = ('faster-whisper', 'ctranslate2') if asr_runtime.linux() else ('mlx-whisper', 'mlx')
         snapshot = Path(snapshot_download(repo_id=model, local_files_only=True))
         revision = snapshot.name
         if len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision):
-            return model, None
+            return original, None
         if not (snapshot / 'config.json').is_file():
-            return model, None
+            return original, None
         namespace = json.dumps(['pcm16le-16000-vi-transcribe-v1', model, revision,
-                                version('mlx-whisper'), version('mlx')], separators=(',', ':'))
+                                *[version(package) for package in packages]], separators=(',', ':'))
         return str(snapshot), namespace
     except Exception:
         # Optional local-cache discovery must not prevent normal model loading.
-        return model, None
+        return original, None
 
 
 class TranscriptCache:

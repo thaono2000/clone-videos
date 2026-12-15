@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run local MLX Whisper in bounded clips to recover subtitle timing."""
+"""Run local Whisper in bounded clips to recover subtitle timing."""
 import argparse
 import json
 import math
@@ -21,8 +21,13 @@ def main():
 
     with wave.open(args.audio, 'rb') as source:
         duration = source.getnframes() / source.getframerate()
-    import mlx_whisper
+    import asr_runtime
 
+    audio = args.audio
+    if asr_runtime.linux() and duration:
+        # Decode once. Passing a filename for every overlapping chunk re-reads the whole episode.
+        from faster_whisper.audio import decode_audio
+        audio = decode_audio(args.audio)
     segments = []
     count = math.ceil(duration / args.chunk_seconds)
     for index in range(count):
@@ -33,15 +38,25 @@ def main():
             'task': 'transcribe',
             'verbose': False,
             'word_timestamps': True,
-            'clip_timestamps': [start, end],
             'condition_on_previous_text': False,
         }
         if args.language != 'auto':
             options['language'] = args.language
-        result = mlx_whisper.transcribe(args.audio, **options)
+        offset = 0
+        clip = audio
+        if asr_runtime.linux():
+            # Restrict mel feature extraction as well as decoding to this window.
+            first = round(start * 16000)
+            clip = audio[first:round(end * 16000)]
+            if not clip.size:
+                continue
+            offset = first / 16000
+        else:
+            options['clip_timestamps'] = [start, end]
+        result = asr_runtime.transcribe(clip, **options)
         for item in result.get('segments', []):
             text = str(item.get('text') or '').strip()
-            item_start, item_end = float(item.get('start', 0)), float(item.get('end', 0))
+            item_start, item_end = offset + float(item.get('start', 0)), offset + float(item.get('end', 0))
             if text and item_end > item_start:
                 words = []
                 for word in item.get('words') or []:
@@ -50,8 +65,8 @@ def main():
                     if word_text and isinstance(word_start, (int, float)) and isinstance(word_end, (int, float)) and word_end > word_start:
                         words.append({
                             'word': word_text,
-                            'start': round(float(word_start), 3),
-                            'end': round(float(word_end), 3),
+                            'start': round(offset + float(word_start), 3),
+                            'end': round(offset + float(word_end), 3),
                             'probability': word.get('probability'),
                         })
                 segments.append({'start': item_start, 'end': item_end, 'text': text, 'words': words})

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "$(uname -s)" == Linux ]]; then exec bash scripts/setup-linux.sh voice; fi
 if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
   echo 'VoxCPM2 MLX cần macOS Apple Silicon.'
   exit 1

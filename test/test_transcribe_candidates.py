@@ -8,7 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
 class CandidateTranscriptIdentityTest(unittest.TestCase):
+    @patch("sys.platform", "darwin")
     def test_repeated_candidate_ids_keep_their_speaker_scoped_keys(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

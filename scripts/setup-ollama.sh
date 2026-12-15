@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "$(uname -s)" == Linux ]]; then
+  command -v ollama >/dev/null || { echo 'Cài Ollama từ https://ollama.com/download/linux rồi chạy ollama serve.'; exit 1; }
+  exec ollama pull qwen3:8b
+fi
 if [[ "$(uname -s)" != Darwin ]]; then
   echo 'Script này cài Ollama local trên macOS.'
   exit 1

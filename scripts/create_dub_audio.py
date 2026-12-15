@@ -164,11 +164,19 @@ MODE_DEFAULTS = {
 }
 
 
+GGUF_MODEL = 'VoxCPM2-GGUF-Q8_0/169f64d-76819dd-continuation-v1'
+
+
 def model_config(profile, mode='fast'):
     if mode not in MODE_DEFAULTS:
         raise RuntimeError('Chế độ VoxCPM2 không hợp lệ.')
     default_model, default_steps = MODE_DEFAULTS[mode]
     selected = str(profile.get('model') or 'auto').lower()
+    linux = sys.platform.startswith('linux')
+    if linux:
+        if selected == '4bit':
+            raise RuntimeError('Ubuntu dùng VoxCPM2 GGUF Q8. Chọn Auto hoặc 8-bit cho speaker.')
+        default_model = '8bit'
     selected = default_model if selected in ('', 'auto') else selected
     if selected not in MODEL_IDS:
         raise RuntimeError('Speaker chọn model VoxCPM2 không hợp lệ.')
@@ -179,7 +187,7 @@ def model_config(profile, mode='fast'):
         raise RuntimeError('Tham số inference VoxCPM2 không hợp lệ.') from None
     if not 1 <= steps <= 30 or not math.isfinite(cfg) or not 0 < cfg <= 10:
         raise RuntimeError('Tham số inference VoxCPM2 ngoài giới hạn.')
-    return {'model': MODEL_IDS[selected], 'model_key': selected, 'inference_timesteps': steps, 'cfg_value': cfg}
+    return {'model': GGUF_MODEL if linux else MODEL_IDS[selected], 'model_key': selected, 'inference_timesteps': steps, 'cfg_value': cfg}
 
 
 def filter_confirmed_non_speech(cues, skipped_initial=0):
@@ -228,6 +236,8 @@ class ModelStore:
         return self.model, reused
 
     def clear(self):
+        if self.name == GGUF_MODEL and self.model is not None:
+            self.model.close()
         self.model = None
         self.name = None
         gc.collect()
@@ -360,25 +370,31 @@ class ClipPipeline:
 
 
 def generate_group(name, batches, pipeline, store, audits, folder):
-    """Serialize MLX on the calling thread and overlap CPU work with the next cue."""
-    from voxcpm_runtime import reference_encoder
-    import mlx.core as mx
-    from mlx_audio.audio_io import write as audio_write
-    from mlx_audio.tts.utils import load_model
-
+    """Serialize inference while CPU fitting overlaps the next cue."""
     started = time.perf_counter()
-    mx.reset_peak_memory()
-    try:
-        model, reused = store.acquire(name, load_model)
-        if not reused and os.environ.get("STUDIO_VOXCPM_COMPILE") == "1":
-            model.compile_model()
-    except Exception as error:
-        store.clear()
-        raise RuntimeError(f"Không thể nạp {name}; không tự chuyển sang model khác.") from error
-    load_seconds = time.perf_counter() - started
     encoder = None
-    if os.environ.get("STUDIO_REFERENCE_CACHE") == "1":
-        encoder = reference_encoder(model, mx.eval)
+    gguf = name == GGUF_MODEL
+    if gguf:
+        from linux_voice import GGUFVoice, read_reference
+        model, reused = store.acquire(name, GGUFVoice)
+        hits_before = model.hits
+        references = {}
+    else:
+        from voxcpm_runtime import reference_encoder
+        import mlx.core as mx
+        from mlx_audio.audio_io import write as audio_write
+        from mlx_audio.tts.utils import load_model
+        mx.reset_peak_memory()
+        try:
+            model, reused = store.acquire(name, load_model)
+            if not reused and os.environ.get("STUDIO_VOXCPM_COMPILE") == "1":
+                model.compile_model()
+        except Exception as error:
+            store.clear()
+            raise RuntimeError(f"Không thể nạp {name}; không tự chuyển sang model khác.") from error
+        if os.environ.get("STUDIO_REFERENCE_CACHE") == "1":
+            encoder = reference_encoder(model, mx.eval)
+    load_seconds = time.perf_counter() - started
     generated_seconds = synthesis = 0.0
     generation_started = time.perf_counter()
     for batch in batches:
@@ -388,31 +404,39 @@ def generate_group(name, batches, pipeline, store, audits, folder):
         raw = folder / f"{index:05d}.raw.wav"
         try:
             started = time.perf_counter()
-            result = generate_clone(
-                encoder.for_task(task) if encoder else model,
-                task['text'], task['profile']['referenceAudio'], task['reference_text'],
-                task['config']['inference_timesteps'], task['config']['cfg_value'])
-            audio_write(str(raw), result.audio, result.sample_rate)
+            if gguf:
+                key = task['reference_hash']
+                if key not in references:
+                    references[key] = read_reference(task['profile']['referenceAudio'])
+                generated_seconds += model.generate(task, references[key], raw)
+            else:
+                result = generate_clone(
+                    encoder.for_task(task) if encoder else model,
+                    task['text'], task['profile']['referenceAudio'], task['reference_text'],
+                    task['config']['inference_timesteps'], task['config']['cfg_value'])
+                audio_write(str(raw), result.audio, result.sample_rate)
+                generated_seconds += len(result.audio) / result.sample_rate
+                del result
             synthesis += time.perf_counter() - started
-            generated_seconds += len(result.audio) / result.sample_rate
-            del result
         except Exception as error:
             raise RuntimeError(f"VoxCPM2 lỗi khi tạo câu phụ đề {index} bằng {name}.") from error
         pipeline.submit(batch)
         audits[task['profile']['id']]['generation_calls'] += 1
     info = encoder.encode.cache_info() if encoder else None
+    hits = model.hits - hits_before if gguf else (info.hits if info else 0)
     return {
         'model': name, 'load_seconds': round(load_seconds, 3), 'model_reused': reused,
         'generation_seconds': round(time.perf_counter() - generation_started, 3),
         'synthesis_seconds': round(synthesis, 3), 'generated_audio_seconds': round(generated_seconds, 3),
         'synthesis_rtf': round(synthesis / generated_seconds, 5) if generated_seconds else None,
-        'reference_cache_enabled': bool(encoder), 'reference_cache_hits': info.hits if info else 0,
-        'reference_cache_misses': info.misses if info else 0,
-        'compile_requested': os.environ.get("STUDIO_VOXCPM_COMPILE") == "1",
+        'reference_cache_enabled': gguf or bool(encoder), 'reference_cache_hits': hits,
+        'reference_cache_misses': len(batches) - hits if gguf else (info.misses if info else 0),
+        'compile_requested': not gguf and os.environ.get("STUDIO_VOXCPM_COMPILE") == "1",
         'generation_calls': len(batches),
         'inference_timesteps': sorted({b[0]['config']['inference_timesteps'] for b in batches}),
         'cfg_values': sorted({b[0]['config']['cfg_value'] for b in batches}),
-        'metal_peak_bytes': int(mx.get_peak_memory()),
+        'metal_peak_bytes': 0 if gguf else int(mx.get_peak_memory()),
+        'device': model.device if gguf else 'metal',
     }
 
 
@@ -484,7 +508,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
                 "reference_audio_sha256": reference_hash,
                 "reference_text_sha256": hashlib.sha256(reference_text.encode("utf-8")).hexdigest(),
                 "reference_text_characters": len(reference_text),
-                "conditioning": "VoxCPM2 reference audio (ref_text supplied for compatibility)",
+                "conditioning": "VoxCPM2 GGUF prompt audio + transcript" if config["model"] == GGUF_MODEL else "VoxCPM2 reference audio (ref_text supplied for compatibility)",
                 "models": [], "generation_calls": 0, "cache_hits": 0,
             }
         audit = audits[profile["id"]]
@@ -494,7 +518,7 @@ def create_audio(manifest_path, output_path, engine, model_store=None):
         cached = None
         if multi:
             # Experimental compiled kernels may differ numerically from eager MLX.
-            model_key = config['model'] + ('/compiled-v1' if os.environ.get('STUDIO_VOXCPM_COMPILE') == '1' else '')
+            model_key = config['model'] + ('/compiled-v1' if config['model'] != GGUF_MODEL and os.environ.get('STUDIO_VOXCPM_COMPILE') == '1' else '')
             digest = cache_key(profile['id'], text, reference_hash, reference_text, model_key, **parameters)
             cached = cache_dir / f"{profile['id']}-{digest}.wav"
         tasks.append({

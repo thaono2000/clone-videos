@@ -1,3 +1,4 @@
+import { linux, whisperEngine } from '../src/ai-platform.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -42,17 +43,18 @@ function monitorProcess(commandFragment) {
 
 let studio, stopAsrMonitor;
 try {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') throw Error('MLX Whisper verification requires macOS Apple Silicon.');
+  if (!linux && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw Error('MLX Whisper verification requires macOS Apple Silicon.');
   const referenceAiff = join(root, 'reference.aiff');
   const referenceWav = join(root, 'reference.wav');
   const media = 'synthetic-speech.mp4';
   const video = join(root, media);
-  const text = '你好，我叫艾迪。今天我们一起测试本地语音识别。请在开始之前确认字幕完整，视频原声不会被覆盖。';
+  const text = linux ? 'Hello and welcome to our video studio. This is a test of local speech recognition on this computer. Thank you for listening.' : '你好，我叫艾迪。今天我们一起测试本地语音识别。请在开始之前确认字幕完整，视频原声不会被覆盖。';
   const voice = 'Eddy (Chinese (China mainland))';
-  requireCommand('/usr/bin/say', ['-v', voice, '-r', '185', '-o', referenceAiff, text]);
+  if (linux) requireCommand('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', "flite=text='" + text + "':voice=slt", referenceAiff]);
+  else requireCommand('/usr/bin/say', ['-v', voice, '-r', '185', '-o', referenceAiff, text]);
   const duration = Number(requireCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', referenceAiff]).trim());
   if (!Number.isFinite(duration) || duration < 5 || duration > 15) {
-    throw Error(`macOS voice “${voice}” did not produce a 5–15 second reference. Download that system voice and retry.`);
+    throw Error('Expected a synthetic reference with 5–15 seconds of audio.');
   }
   requireCommand('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', referenceAiff, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', referenceWav]);
   requireCommand('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `color=c=black:s=320x240:r=24:d=${duration}`, '-i', referenceWav, '-shortest', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', video]);
@@ -60,7 +62,7 @@ try {
   studio = createStudio(root);
   stopAsrMonitor = monitorProcess('scripts/transcribe.py');
   const asrStarted = performance.now();
-  const { id } = studio.enqueue({ authorized: true, media, kind: 'transcribe', source: 'zh', whisperModel: 'mlx-community/whisper-small-mlx' });
+  const { id } = studio.enqueue({ authorized: true, media, kind: 'transcribe', source: linux ? 'en' : 'zh', whisperModel: 'mlx-community/whisper-small-mlx' });
   let job;
   for (let tries = 0; tries < 600; tries++) {
     job = studio.snapshot().jobs.find(item => item.id === id);
@@ -69,7 +71,7 @@ try {
   }
   if (job?.status !== 'done') throw Error(`Whisper application queue failed: ${job?.detail || 'timeout'}`);
   const cues = parseSrt(await (await import('node:fs/promises')).readFile(video + '.original.srt', 'utf8'));
-  if (!cues.length || !cues.some(cue => /[\u3400-\u9fff]/u.test(cue.text))) throw Error('Whisper returned no Chinese speech cues.');
+  if (!cues.length || !cues.some(cue => (linux ? /video|studio|speech/i : /[\u3400-\u9fff]/u).test(cue.text))) throw Error('Whisper returned no expected speech cues.');
   const health = await studio.health();
   if (!health.engines.mlxWhisper.inferenceVerified) throw Error('Studio did not record successful Whisper inference.');
   const asrSeconds = Number(((performance.now() - asrStarted) / 1000).toFixed(2));
@@ -83,14 +85,14 @@ try {
   const ecapa = JSON.parse(ecapaOutput.trim().split('\n').at(-1));
   if (ecapa.status !== 'passed' || ecapa.embeddingDimensions !== 192) throw Error('ECAPA smoke test returned an invalid result.');
   ecapa.seconds = Number(((performance.now() - ecapaStarted) / 1000).toFixed(2));
-  recordInferenceVerification(project, 'mlx-whisper', `Whisper app queue recognized ${cues.length} Chinese cues from local synthetic speech.`);
+  recordInferenceVerification(project, whisperEngine, `Whisper app queue recognized ${cues.length} speech cues from local synthetic speech.`);
   recordInferenceVerification(project, 'speechbrain', 'ECAPA embedding helper produced a finite 192-dimensional synthetic-speech embedding.');
 
   console.log(JSON.stringify({
     status: 'passed',
-    fixture: 'macOS built-in Chinese speech synthesis; no external speaker or cloned voice',
+    fixture: 'Local synthetic speech; no external speaker or cloned voice',
     durationSeconds: Number(duration.toFixed(2)),
-    whisper: { status: 'passed', model: 'mlx-community/whisper-small-mlx', device: 'Apple GPU / MLX', cueCount: cues.length, seconds: asrSeconds, ...asrResource, inferenceVerified: health.engines.mlxWhisper.inferenceVerified },
+    whisper: { status: 'passed', model: linux ? process.env.STUDIO_WHISPER_MODEL || 'Systran/faster-whisper-small' : 'mlx-community/whisper-small-mlx', runtime: health.engines.mlxWhisper.details, cueCount: cues.length, seconds: asrSeconds, ...asrResource, inferenceVerified: health.engines.mlxWhisper.inferenceVerified },
     ecapa,
   }, null, 2));
 } finally {

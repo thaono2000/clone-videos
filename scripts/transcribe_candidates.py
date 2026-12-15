@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transcribe local voice-reference candidates with one cached MLX Whisper model."""
+"""Transcribe local voice-reference candidates with one cached Whisper model."""
 import argparse
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ def main():
     args = parser.parse_args()
 
     request = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
-    import mlx_whisper
+    import asr_runtime
 
     results = []
     for item in request.get('items', []):
@@ -24,7 +24,7 @@ def main():
         options = {'path_or_hf_repo': args.model, 'verbose': False, 'task': 'transcribe'}
         if args.language != 'auto':
             options['language'] = args.language
-        result = mlx_whisper.transcribe(str(audio), **options)
+        result = asr_runtime.transcribe(str(audio), **options)
         cues = [segment for segment in result.get('segments', []) if str(segment.get('text', '')).strip()]
         results.append({
             'candidate_id': str(item['candidate_id']),

@@ -12,6 +12,7 @@ spec.loader.exec_module(dub)
 
 
 class CreateDubAudioTest(unittest.TestCase):
+    @patch("sys.platform", "darwin")
     def test_mode_defaults_and_explicit_per_speaker_model(self):
         self.assertEqual((dub.model_config({}, 'fast')['model_key'], dub.model_config({}, 'fast')['inference_timesteps']), ('4bit', 5))
         self.assertEqual((dub.model_config({}, 'quality')['model_key'], dub.model_config({}, 'quality')['inference_timesteps']), ('8bit', 7))

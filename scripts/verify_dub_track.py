@@ -117,10 +117,10 @@ class Verifier:
     def infer(self, windows):
         # Full disk-cache hits need neither MLX imports nor a model load.
         import numpy as np
-        import mlx_whisper
+        import asr_runtime
         samples = [np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768 for raw in windows]
         texts = [None] * len(samples)
-        if not self.batch_error and len(samples) > 1 and all(len(x) < 30 * 16000 for x in samples):
+        if not asr_runtime.linux() and not self.batch_error and len(samples) > 1 and all(len(x) < 30 * 16000 for x in samples):
             self.batch_calls += 1
             try:
                 result = decode_batch(samples, self.model_path)
@@ -134,7 +134,7 @@ class Verifier:
         for i, text in enumerate(texts):
             if text is None:
                 self.single_calls += 1
-                result = mlx_whisper.transcribe(samples[i], path_or_hf_repo=self.model_path,
+                result = asr_runtime.transcribe(samples[i], path_or_hf_repo=self.model_path,
                                                 language='vi', task='transcribe', verbose=None,
                                                 condition_on_previous_text=False)
                 texts[i] = str(result.get('text', '')).strip()
@@ -151,6 +151,9 @@ def main():
     args = parser.parse_args()
     manifest = json.loads(Path(args.manifest).read_text(encoding='utf8'))
     batch_size = max(1, min(4, int(os.environ.get('STUDIO_VERIFY_BATCH_SIZE', '1'))))
+    import asr_runtime
+    if asr_runtime.linux():
+        batch_size = 1
     model_path, namespace = args.model, None
     if os.environ.get('STUDIO_VERIFY_ASR_CACHE') == '1':
         model_path, namespace = pinned_model(args.model)
@@ -182,7 +185,7 @@ def main():
                                persistent=cache.path is not None, batch_size=batch_size,
                                batch_calls=verifier.batch_calls, fallback_windows=verifier.fallbacks,
                                batch_error=verifier.batch_error)
-    report['model'] = args.model
+    report['model'] = asr_runtime.model_id(args.model)
     tmp = target.with_suffix(target.suffix + '.tmp')
     tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf8')
     tmp.replace(target)

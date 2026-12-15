@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "$(uname -s)" == Linux ]]; then exec bash scripts/setup-linux.sh dubbing; fi
 if [[ "$(uname -s)" != Darwin ]]; then echo 'Lồng tiếng hiện dùng giọng macOS (say) và chỉ chạy trên Mac.'; exit 1; fi
 if [[ -n "${PYTHON_BIN:-}" ]]; then
   PYTHON="$PYTHON_BIN"

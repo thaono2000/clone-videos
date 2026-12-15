@@ -11,7 +11,7 @@ import time
 import wave
 from pathlib import Path
 
-from create_dub_audio import RATE, cache_key, create_audio, file_hash
+from create_dub_audio import RATE, cache_key, model_config, create_audio, file_hash
 
 
 def tone(path, seconds, frequency):
@@ -41,7 +41,7 @@ def fixture(root, count, duration):
         start = i * step
         window = step * 0.75
         cues.append(dict(speakerId=speaker, text=text, start=start, end=start + window))
-        key = cache_key(speaker, text, digest, "tone", inference_timesteps=5)
+        key = cache_key(speaker, text, digest, "tone", model=model_config({})['model'], inference_timesteps=5)
         tone(root / f"{speaker}-{key}.wav", window * (1.18 if i % 5 == 0 else 0.85),
              300 + 100 * (i % 3))
     manifest = root / "fixture.json"

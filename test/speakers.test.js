@@ -76,7 +76,7 @@ test('aligns a subtitle offset only to a unique matching local ASR segment', () 
     { start: 89, end: 90, text: '别的句子' },
   ]);
   assert.equal(aligned[0].start, 85);
-  assert.equal(aligned[0].alignment.method, 'mlx-whisper');
+  assert.equal(aligned[0].alignment.method, process.platform === 'linux' ? 'faster-whisper' : 'mlx-whisper');
   assert.equal(aligned[0].alignment.segmentIndex, 0);
   assert.equal(alignCuesToSpeech([cue], [{ start: 85, end: 86, text: '无关内容' }])[0].start, 90);
   assert.equal(alignCuesToSpeech([cue], [{ start: 100, end: 101, text: '我来帮你' }])[0].start, 90);
@@ -204,7 +204,7 @@ test('word alignment accepts structured ASR data with missing word timestamps', 
     segments: [{ start: 3, end: 4, text: '你好朋友' }], words: [],
   });
   assert.equal(cue.start, 3);
-  assert.equal(cue.alignment.method, 'mlx-whisper');
+  assert.equal(cue.alignment.method, process.platform === 'linux' ? 'faster-whisper' : 'mlx-whisper');
 });
 
 test('same speaker alignment retains corrected timestamps and conflicting evidence requires review', () => {

@@ -9,12 +9,36 @@ import sys
 import time
 from pathlib import Path
 
-MODELS=('mlx-community/VoxCPM2-4bit','mlx-community/VoxCPM2-8bit')
+MODELS=('VoxCPM2-GGUF-Q8_0',) if sys.platform.startswith('linux') else ('mlx-community/VoxCPM2-4bit','mlx-community/VoxCPM2-8bit')
 
 def digest(path):
     with open(path,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
 
 def worker(model, reference, transcript, text, output, repetitions):
+    if sys.platform.startswith('linux'):
+        from linux_voice import GGUFVoice, read_reference
+        pcm = read_reference(reference)
+        started = time.perf_counter()
+        engine = GGUFVoice(model)
+        load_seconds = time.perf_counter() - started
+        rows = []
+        try:
+            for i in range(repetitions):
+                wav = output / f'Q8_0-{i + 1}.wav'
+                task = dict(index=i + 1, text=text, reference_text=transcript,
+                            config=dict(inference_timesteps=7, cfg_value=2.0))
+                start = time.perf_counter()
+                seconds = engine.generate(task, pcm, wav)
+                elapsed = time.perf_counter() - start
+                rows.append(dict(file=wav.name, inference_seconds=round(elapsed, 3),
+                                 audio_seconds=round(seconds, 3), rtf=round(elapsed / seconds, 3)))
+        finally:
+            engine.close()
+        return dict(model=model, device=engine.device, load_seconds=round(load_seconds, 3),
+                    runs=rows, peak_rss_bytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+                    reference_audio_sha256=digest(reference), reference_text_sha256=hashlib.sha256(transcript.encode()).hexdigest(),
+                    target_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                    reference_conditioned=True, manual_listening_required=True)
     import mlx.core as mx
     from mlx_audio.audio_io import write
     from mlx_audio.tts.utils import load_model

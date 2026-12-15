@@ -36,3 +36,4 @@ __pycache__/
 
 /native/core/target/
 /native/desktop/target/
+/.studio-linux/
